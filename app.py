@@ -220,7 +220,7 @@ ROSIE_MISSED_BRIEF_ALERTS_ENABLED = (
 
 # Backend build identity (July 2026). Bumped with every shipped app.py so
 # the Command Center's version light can prove what's actually deployed.
-BACKEND_BUILD = "0702-320"
+BACKEND_BUILD = "0702-321"
 
 # Resend key as a module-level name (July 24, 2026). Two email senders,
 # team invites and Crew welcome emails, referenced this bare name but it
@@ -2641,6 +2641,36 @@ ALTER TABLE sentry_subscribers ADD COLUMN IF NOT EXISTS renews_at BIGINT;
 ALTER TABLE sentry_subscribers ADD COLUMN IF NOT EXISTS renewal_notice_ym TEXT;
 ALTER TABLE sentry_subscribers ADD COLUMN IF NOT EXISTS meta_fbp TEXT;
 ALTER TABLE sentry_subscribers ADD COLUMN IF NOT EXISTS meta_fbc TEXT;
+
+-- ── What this subscriber actually pays (Nov 8, 2026) ──
+-- Stormline prices went up today: All-Season $9 to $12, Daily $12 to $24,
+-- extra address $8 to $12. Nobody already subscribed pays a penny more.
+--
+-- Stripe handles the money on its own: a subscription renews at the amount
+-- it was created with, so existing customers keep their old price whatever
+-- the constants in this file say. What did NOT handle itself is the
+-- renewal TEXT, which worked the price out from a hardcoded pair ("$21 if
+-- All-Season else $12") — wrong for anyone with Daily even before today,
+-- and wrong for everybody after it.
+--
+-- So each row remembers what was charged. New rows get the real figure
+-- from Stripe; the backfill below prices existing rows at the OLD rates,
+-- written as literals on purpose so a later price change cannot reach
+-- back and rewrite history.
+ALTER TABLE sentry_subscribers ADD COLUMN IF NOT EXISTS paid_cents INTEGER;
+-- n = addresses on this order. For a group's first row that is itself plus
+-- its extras; for an extra row, or a lone address, it falls back to 1. Only
+-- the first row is ever read (the notice query filters to it), and the pack
+-- and the daily summary were billed per address, so both multiply by n.
+UPDATE sentry_subscribers s
+   SET paid_cents = (
+         SELECT 1200
+              + CASE WHEN COALESCE(s.pack_allseason, FALSE) THEN 900 * n ELSE 0 END
+              + CASE WHEN COALESCE(s.daily, FALSE) THEN 1200 * n ELSE 0 END
+              + 800 * (n - 1)
+           FROM (SELECT GREATEST((SELECT COUNT(*) FROM sentry_subscribers g
+                                   WHERE g.group_id = s.id), 1) AS n) q)
+ WHERE s.paid_cents IS NULL;
 ALTER TABLE pro_brief_drafts ADD COLUMN IF NOT EXISTS weather_details TEXT;
 ALTER TABLE pro_brief_drafts ADD COLUMN IF NOT EXISTS whats_ahead TEXT;
 ALTER TABLE pro_brief_drafts ADD COLUMN IF NOT EXISTS image_url TEXT;
@@ -10498,6 +10528,24 @@ def stripe_webhook_v2():
                     _sids = (md.get("sentry_ids") or md.get("sentry_id") or "")
                     _sid_list = str(_sids).split(",")
                     _activate_sentry_group(_sid_list, stripe_customer_id)
+                    # Remember what Stripe actually charged, so the renewal
+                    # text quotes their price and not today's list price.
+                    try:
+                        _amt = int(session.get("amount_total") or 0)
+                        if _amt > 0:
+                            _ids_int = [int(x) for x in _sid_list
+                                        if str(x).strip().isdigit()]
+                            if _ids_int:
+                                with db() as _c:
+                                    with _c.cursor() as _cur:
+                                        _cur.execute(
+                                            """UPDATE sentry_subscribers
+                                                  SET paid_cents = %s
+                                                WHERE id = ANY(%s)""",
+                                            (_amt, _ids_int))
+                    except Exception as e:
+                        print(f"[stripe-webhook] sentry paid_cents write failed: "
+                              f"{e!r}", flush=True)
                     _sch_id, _sub_email = _school_id_for_sentry_ids(_sid_list)
                     if _sch_id:
                         _credit_school(
@@ -13406,8 +13454,8 @@ WV_HEADER = """<header>
     <div class=dd>
       <h6>Robots watch addresses</h6>
       <a href="/forecast"><b>AI Forecast</b><i>Free</i></a>
-      <a href="/stormline"><b>Stormline</b><i>$12/yr</i></a>
-      <a href="/stormlinedaily"><b>Stormline Daily</b><i>$24/yr</i></a>
+      <a href="/stormline"><b>Stormline</b><i>$1/mo &middot; $12/yr</i></a>
+      <a href="/stormlinedaily"><b>Stormline Daily</b><i>$3/mo &middot; $36/yr</i></a>
       <h6>Meteorologists watch your plans</h6>
       <a href="/sidekick"><b>Sidekick</b><i>$5 an event</i></a>
       <a href="/met-review"><b>Met Review</b><i>$19</i></a>
@@ -13450,8 +13498,8 @@ WV_HEADER = """<header>
  <div id=mnav>
    <h6>Products</h6>
    <a href="/forecast">AI Forecast &middot; Free</a>
-   <a href="/stormline">Stormline &middot; $12/yr</a>
-   <a href="/stormlinedaily">Stormline Daily &middot; $24/yr</a>
+   <a href="/stormline">Stormline &middot; $1/mo</a>
+   <a href="/stormlinedaily">Stormline Daily &middot; $3/mo</a>
    <a href="/sidekick">Sidekick &middot; $5 an event</a>
    <a href="/met-review">Met Review &middot; $19</a>
    <a href="/watch">Watch &middot; $49/event day</a>
@@ -15298,10 +15346,23 @@ def _activate_gameday_passes(pass_ids) -> None:
         pass
 
 
-SENTRY_PRICE_CENTS = 1200
-SENTRY_EXTRA_ADDRESS_CENTS = 800   # WeatherCall charges full price again; we don't
-SENTRY_ALLSEASON_CENTS = 900       # winter + frost/freeze + heat/wind, one checkbox
-SENTRY_DAILY_CENTS = 1200          # on top of the $12 base = $24/yr all in
+# Everything a round dollar a month (Nov 8, 2026). The old set was $12 /
+# $8 / $9 / $12, which priced out at 67 and 75 cents a month and read
+# badly beside a monthly figure on the pricing page.
+#
+# Daily was the one that had to move on its own account. A daily text is
+# about two segments, 365 days a year, which costs roughly $9.33 to
+# deliver against $12 of revenue — a 22% margin before Stripe's cut. At
+# $24 it keeps 61%. The others were already at 87-94% and move only so
+# the page can say one thing.
+#
+# Nobody already subscribed pays more: a Stripe subscription renews at the
+# amount it was created with, and sentry_subscribers.paid_cents remembers
+# that figure so the renewal text quotes their price rather than this one.
+SENTRY_PRICE_CENTS = 1200          # $1 a month
+SENTRY_EXTRA_ADDRESS_CENTS = 1200  # $1 a month each, same as the first
+SENTRY_ALLSEASON_CENTS = 1200      # $1 a month; winter + frost/freeze + heat/wind
+SENTRY_DAILY_CENTS = 2400          # $2 a month; the only one that had a margin problem
 WATCH_CENTS = 4900                 # WeatherValet Watch, per event day
 WATCH_TERMS_VERSION = "watch-2026-08-18"
 
@@ -15337,7 +15398,7 @@ _STORMLINE_HERO = """<div class=hero>
    the warning area, so your phone says nothing while your house is inside it. Put the address
    in, put the right numbers on it, and you are the one who calls home. Two numbers per
    address, included.</p>
-   <div class=price>$12 a year, one address</div>
+   <div class=price>$1 a month &mdash; $12 a year, one address</div>
    <a class=herobuy href="#buy">Put a Stormline on it &rarr;</a>
   </div>
   <!-- Above the fold, the product itself: a real thread, so somebody sees
@@ -15371,14 +15432,14 @@ _STORMLINE_DAILY_HERO = """<div class=hero>
   forecast for your address. Plus everything Stormline does the rest of the year: warning
   texts with radar, a phone call for tornadoes, and word when the warning expires. One message a day,
   and a phone call on the day it matters.</p>
-  <div class=price>$24 a year, all in</div>
+  <div class=price>$3 a month &mdash; $36 a year, all in</div>
 </div>
 <div class=wrap style="padding-bottom:0">
   <div class=card>
-    <h2>Two dollars a month, and here is exactly what you get</h2>
+    <h2>Three dollars a month, and here is exactly what you get</h2>
     <ul class=feat>
-      <li><b>A morning message, every day.</b> High, low, chance of rain, wind, and what
-      tonight looks like. Reformatted from the Weather Service's own forecast for your
+      <li><b>A morning message, every day.</b> High, low, whether it is going to rain and
+      when, wind, and what tonight looks like. Reformatted from the Weather Service's own forecast for your
       address, and labeled automated in every single message.</li>
       <li><b>You pick the hour</b>, 5 AM to 10 AM, local to the address we watch. Change it
       yourself any time from the link in your messages.</li>
@@ -15400,8 +15461,8 @@ _STORMLINE_DAILY_HERO = """<div class=hero>
 
 _SENTRY_PAGE = """<!doctype html><html lang=en><head><meta charset=utf-8>
 <meta name=viewport content="width=device-width,initial-scale=1">
-<title>WeatherValet Stormline - watch the address you cannot stand next to - $12/year</title>
-<meta name=description content="Official National Weather Service warnings for one exact address. Texts with radar, a phone call for tornadoes, and word when it expires. $12 a year.">
+<title>WeatherValet Stormline - watch the address you cannot stand next to - $1 a month</title>
+<meta name=description content="Official National Weather Service warnings for one exact address. Texts with radar, a phone call for tornadoes, and word when it expires. A dollar a month, $12 a year.">
 <style>
 __WV_TOKENS__
 /* Stormline runs on the shared shell. Only the accent and the page-specific
@@ -15562,7 +15623,9 @@ button:disabled{opacity:.55;transform:none;box-shadow:none}
   color:#8FA6C6;margin:26px 0 11px}
 .total{display:flex;justify-content:space-between;align-items:baseline;margin:20px 0 0;padding-top:18px;
   border-top:1px solid rgba(126,182,255,.24);font-size:15px;color:#A9BDD8}
-.total b{font-size:30px;color:#fff;font-weight:800;letter-spacing:-.02em}
+.total b{font-size:30px;color:#fff;font-weight:800;letter-spacing:-.02em;text-align:right}
+.total b i{display:block;font-style:normal;font-size:13px;font-weight:700;
+  letter-spacing:0;color:#9FC0F0;margin-top:1px}
 /* The two-step signup card (Aug 27, 2026, premium pass same day).
    A gradient navy header band carries the step and the promise; the body
    is sectioned so the eye gets one job at a time. Step 1 asks who and
@@ -15749,7 +15812,7 @@ __WV_HEADER__
       <li><b>Two phone numbers per address.</b> Yours and your spouse's, or yours and Mom's.</li>
       <li><b>No app, no login, nothing to check.</b> It only speaks when it has something to say.</li>
     </ul>
-    <div class=dollar><b>$12 a year is a dollar a month.</b> One address, watched every hour of
+    <div class=dollar><b>A dollar a month, $12 a year.</b> One address, watched every hour of
     every day, for less than a single cup of coffee a season. Cancel any time.</div>
   </div></div>
 </section>
@@ -15789,7 +15852,7 @@ __WV_HEADER__
           </div>
         </div>
 
-        <button id=s-next>Protect this address &middot; $12/year</button>
+        <button id=s-next>Protect this address &middot; $1/month</button>
         <div class=fine>Next: a quick look at your order, then Stripe checkout. Cancel anytime.</div>
       </div>
     </div>
@@ -15802,7 +15865,7 @@ __WV_HEADER__
         <div class=fprog><span class="fpseg on"></span><span class="fpseg on"></span></div>
       </div>
       <div class=fbody>
-        <div class=ordersum><span>Stormline for <b id=s-addrline>your address</b></span><span class=osamt>$12/yr</span></div>
+        <div class=ordersum><span>Stormline for <b id=s-addrline>your address</b></span><span class=osamt>$1/mo &middot; $12/yr</span></div>
         <div id=err2 class=err></div>
 
         <div class=fsec>
@@ -15811,7 +15874,7 @@ __WV_HEADER__
           <label class=addon id=ad-second for=s-second><input type=checkbox id=s-second>
             <span style="flex:1"><b>Watch a second address</b>
             <i>Mom's house, the lake place, the shop. Same warnings, same bill.</i></span>
-            <span class=amt>+$8/yr</span></label>
+            <span class=amt>+$1/mo</span></label>
 
           <div id=second-wrap style="display:none;margin:-2px 0 12px">
             <label for=s-address2>Second address</label>
@@ -15829,12 +15892,12 @@ __WV_HEADER__
           <label class=addon id=ad-pack for=s-pack><input type=checkbox id=s-pack>
             <span style="flex:1"><b>All-Season pack</b>
             <i>Winter storms, ice, frost and freeze, extreme heat and high wind.</i></span>
-            <span class=amt>+$9/yr</span></label>
+            <span class=amt>+$1/mo</span></label>
 
           <label class=addon id=ad-daily for=s-daily><input type=checkbox id=s-daily>
             <span style="flex:1"><b>Add the morning summary</b>
             <i>One text at the hour you pick. Automated, and it says so.</i></span>
-            <span class=amt>+$12/yr</span></label>
+            <span class=amt>+$2/mo</span></label>
 
           <div id=daily-wrap style="display:none;margin:-2px 0 12px">
             <label for=s-hour>Send it at</label>
@@ -15858,7 +15921,7 @@ __WV_HEADER__
           </div>
         </div>
 
-        <div class=total><span id=s-summary>Stormline, one address</span><b id=s-total>$12/yr</b></div>
+        <div class=total><span id=s-summary>Stormline, one address</span><b id=s-total>$12/yr<i>$1 a month</i></b></div>
         <button id=s-go>Continue to checkout &middot; $12/year</button>
         <a id=s-back class=backlink>&larr; Back to the address</a>
         <div class=fine>Checkout is handled by Stripe. Cancel anytime. Alerts relay official National Weather Service warnings for the exact address you enter.</div>
@@ -15892,7 +15955,7 @@ __WV_HEADER__
 </section>
 
 <div class=stickybuy>
-  <div><b>$12 a year</b><i>One address, watched all year</i></div>
+  <div><b>$1 a month</b><i>One address, watched all year</i></div>
   <a href="#buy">Put one on it</a>
 </div>
 __WV_FOOTER__
@@ -15985,11 +16048,13 @@ document.getElementById('s-go').addEventListener('click', function(){
 function wvAddrCount(){ return document.getElementById('s-second').checked ? 2 : 1; }
 function wvTotal(){
   var n = wvAddrCount();
-  var cents = 1200 + (n - 1) * 800
-    + (document.getElementById('s-pack').checked ? 900 * n : 0)
-    + (document.getElementById('s-daily').checked ? 1200 * n : 0);
+  var cents = 1200 + (n - 1) * 1200
+    + (document.getElementById('s-pack').checked ? 1200 * n : 0)
+    + (document.getElementById('s-daily').checked ? 2400 * n : 0);
   return (cents / 100).toFixed(0);
 }
+/* Every piece is a round dollar a month, so this never shows cents. */
+function wvMonthly(){ return (Number(wvTotal()) / 12).toFixed(0); }
 function wvGoLabel(){ return 'Continue to checkout \u00b7 $' + wvTotal() + '/year'; }
 function wvSync(){
   var second = document.getElementById('s-second').checked;
@@ -16007,7 +16072,8 @@ function wvSync(){
   if (pack) { bits.push('All-Season pack'); }
   if (daily) { bits.push('morning summary'); }
   document.getElementById('s-summary').textContent = bits.join(' + ');
-  document.getElementById('s-total').textContent = '$' + wvTotal() + '/yr';
+  document.getElementById('s-total').innerHTML =
+    '$' + wvTotal() + '/yr<i>$' + wvMonthly() + ' a month</i>';
   document.getElementById('s-go').textContent = wvGoLabel();
 }
 document.getElementById('s-second').addEventListener('change', wvSync);
@@ -17454,7 +17520,7 @@ message to stop them.</div>""")
 _PRICING_PAGE = """<!doctype html><html lang=en><head><meta charset=utf-8>
 <meta name=viewport content="width=device-width,initial-scale=1">
 <title>Pricing - WeatherValet</title>
-<meta name=description content="Free AI forecasts, $12 a year for warnings on one address, $16 for a series with a Meteorologist, $19 for one answer, $49 for an event day, or $99 a month for your own Meteorologist.">
+<meta name=description content="Free AI forecasts, a dollar a month for warnings on one address, $16 for a series with a Meteorologist, $19 for one answer, $49 for an event day, or $99 a month for your own Meteorologist.">
 <style>
 __WV_TOKENS__
 :root{--accent:#1E6BFF}
@@ -17473,6 +17539,8 @@ h1{font-size:clamp(32px,5.6vw,52px);font-weight:900;letter-spacing:-.03em;color:
 .tier:hover{border-color:rgba(224,36,60,.55);transform:translateY(-3px)}
 .tier .t{font-size:19px;font-weight:800;color:#fff;letter-spacing:-.02em}
 .tier .p{color:#7EB6FF;font-weight:800;margin:3px 0 10px}
+.tier .p i{display:block;font-style:normal;font-weight:600;color:#8FA6C6;
+  font-size:12.5px;margin-top:1px}
 .tier p{margin:0 0 14px;font-size:14.5px;color:#B9CAE4;line-height:1.6}
 .tier ul{margin:0 0 14px;padding-left:18px;color:#B9CAE4;font-size:14px;line-height:1.7}
 .tier a.go{font-size:14px;color:#7EB6FF;font-weight:700}
@@ -17494,13 +17562,13 @@ __WV_HEADER__
     <div class=tier><div class=t>AI Forecast</div><div class=p>Free</div>
       <p>Ask once. Get an answer in seconds. It's AI, and we'll never pretend otherwise.</p>
       <a class=go href="/forecast">Ask it now &rarr;</a></div>
-    <div class=tier><div class=t>Stormline</div><div class=p>$12/year</div>
+    <div class=tier><div class=t>Stormline</div><div class=p>$1/month<i>$12 a year</i></div>
       <p>You don't watch the weather. Stormline watches your address.</p>
       <ul><li>Warning texts with a radar map</li><li>A phone call for tornado warnings</li>
       <li>A text when the warning expires</li><li>Two phone numbers per address</li>
-      <li>+$8/yr another address &middot; +$9/yr All-Season pack</li></ul>
+      <li>+$1/mo another address &middot; +$1/mo All-Season pack</li></ul>
       <a class=go href="/stormline">Put a Stormline on it &rarr;</a></div>
-    <div class=tier><div class=t>Stormline Daily</div><div class=p>$24/year</div>
+    <div class=tier><div class=t>Stormline Daily</div><div class=p>$3/month<i>$36 a year</i></div>
       <p>The forecast finds you every morning. And the warning finds you at 2 AM.</p>
       <ul><li>Everything in Stormline</li><li>A morning summary at the hour you pick</li>
       <li>Labeled automated in every message</li></ul>
@@ -17872,7 +17940,7 @@ __WV_HEADER__
       <p>A Meteorologist studies your exact date and place and writes you back. One answer,
       from a human, about your day.</p>
       <a href="/met-review">Get a review &rarr;</a></div>
-    <div class=card><b>Stormline</b><div class=p>$12/year</div>
+    <div class=card><b>Stormline</b><div class=p>$1/month</div>
       <p>Official warnings for one exact address, all year. Texts with radar, a phone call for
       tornadoes, and a text when the warning expires.</p>
       <a href="/stormline">Put a Stormline on it &rarr;</a></div>
@@ -18264,9 +18332,9 @@ def crew_signup():
 WV_TIERS = {
     "forecast": ("AI Forecast", "Free", "/forecast",
                  "Ask once, get an answer in seconds. It's AI, and we'll never pretend otherwise."),
-    "stormline": ("Stormline", "$12/year", "/stormline",
+    "stormline": ("Stormline", "$1/month", "/stormline",
                   "Official warnings for one exact address. Texts with radar, a phone call for tornadoes, a text when the warning expires."),
-    "daily": ("Stormline Daily", "$24/year", "/stormlinedaily",
+    "daily": ("Stormline Daily", "$3/month", "/stormlinedaily",
               "Everything Stormline does, plus a plain forecast every morning at the hour you pick."),
     "sidekick": ("Sidekick", "$5 an event", "/sidekick",
                  "A Meteorologist covering a whole town on a busy day, and you're on the list."),
@@ -18306,10 +18374,10 @@ AUDIENCES = {
         "picks_title": "What most families end up with",
         "picks": ["stormline", "daily", "review"],
         "close_title": "One dollar a month",
-        "close": "Stormline is $12 a year for one address, and $8 more for a second. Most "
-                 "services charge full price again for the second one. Keep your free phone "
-                 "alerts too. They're good at what they do. This is for the address you can't "
-                 "stand next to.",
+        "close": "Stormline is a dollar a month, $12 a year, for one address, and another "
+                 "dollar a month for every place you add. Keep your free phone alerts too. "
+                 "They're good at what they do. This is for the address you can't stand next "
+                 "to.",
     },
     "weddings": {
         "eyebrow": "Weddings and events",
@@ -27041,8 +27109,8 @@ __WV_HEADER__
       <tr><td>1,000</td><td class=n>$3,000</td><td class=n>$3,000</td></tr>
     </table>
     <div class=fine>25% of every payment, for as long as each subscription stays
-    active. Families who add our all-season pack pay $21, and your share of those
-    is $5.25.</div>
+    active. Families who add our all-season pack pay $24, and your share of those
+    is $6.</div>
   </div>
 
   <div class=kh>How it works</div>
@@ -28139,6 +28207,8 @@ h3{font-size:clamp(20px,2.6vw,26px);margin:0 0 10px;font-weight:700;letter-spaci
 .tier:hover{border-color:rgba(224,36,60,.55);transform:translateY(-3px)}
 .tier .t{font-size:19px;font-weight:800;color:#fff;letter-spacing:-.02em}
 .tier .p{color:var(--sky);font-weight:800;margin:3px 0 10px}
+.tier .p i{display:block;font-style:normal;font-weight:600;color:var(--mute);
+  font-size:12.5px;margin-top:1px}
 .tier p{margin:0 0 14px;font-size:14.5px;color:#B9CAE4;line-height:1.6}
 .tier a.go{font-size:14px;color:var(--sky);font-weight:700}
 .robot{font-size:10.5px;letter-spacing:.16em;text-transform:uppercase;color:var(--mute);
@@ -28223,8 +28293,8 @@ __WV_HEADER__
     number on her address. She gets the text, then the call, out loud. Nothing to install.</p>
     <p class=sub><b style="color:#fff">The kids two states away. The shop. The rental. The lake
     place.</b> Anywhere valuable with nobody standing in it.</p>
-    <p class=sub style="margin-bottom:0"><b style="color:#fff">$12 a year is a dollar a month.</b>
-    Add a second address for $8 more, because most services charge full price again.</p>
+    <p class=sub style="margin-bottom:0"><b style="color:#fff">A dollar a month, $12 a year.</b>
+    Every place you add is another dollar a month.</p>
    </div>
   </div>
  </div>
@@ -28291,7 +28361,7 @@ __WV_HEADER__
       <p>You don't watch the weather. Stormline watches your address. Warning texts with radar,
       a phone call for tornadoes, a text when the warning expires.</p>
       <a class=go href="/stormline">Put a Stormline on it &rarr;</a></div>
-    <div class=tier><div class=t>Stormline Daily</div><div class=p>$24/year</div>
+    <div class=tier><div class=t>Stormline Daily</div><div class=p>$3/month<i>$36 a year</i></div>
       <p>The forecast finds you every morning. And the warning finds you at 2 AM.</p>
       <a class=go href="/stormlinedaily">Start the morning message &rarr;</a></div>
   </div>
@@ -28350,8 +28420,8 @@ __WV_HEADER__
   var R={
    ai:{n:"AI Forecast",p:"Free",k:"Ask once. Get an answer in seconds. It's AI, and we'll never pretend otherwise.",c:"Ask it now",u:"/forecast"},
    review:{n:"Met Review",p:"$19 once",k:"You have a decision to make. A Meteorologist studies your date and writes you back.",c:"Get a review",u:"/met-review"},
-   storm:{n:"Stormline",p:"$12/year",k:"You don't watch the weather. Stormline watches your address.",c:"Put a Stormline on it",u:"/stormline"},
-   daily:{n:"Stormline Daily",p:"$24/year",k:"The forecast finds you every morning. And the warning finds you at 2 AM.",c:"Start the morning message",u:"/stormlinedaily"},
+   storm:{n:"Stormline",p:"$1/month",k:"You don't watch the weather. Stormline watches your address.",c:"Put a Stormline on it",u:"/stormline"},
+   daily:{n:"Stormline Daily",p:"$3/month",k:"The forecast finds you every morning. And the warning finds you at 2 AM.",c:"Start the morning message",u:"/stormlinedaily"},
    side:{n:"Sidekick",p:"$5 an event",k:"The Meteorologist is watching the big day. You're on the list.",c:"See the days covered",u:"/sidekick"},
    watch:{n:"Watch",p:"$49/event day",k:"One Meteorologist. One event. Nobody else on the thread.",c:"Book a day",u:"/watch"},
    pro:{n:"Pro",p:"from $99/month",k:"Your own Meteorologist, every day, whenever weather affects your plans.",c:"Build my plan",u:"/pro"}};
@@ -47554,7 +47624,8 @@ def _stormline_renewal_notice_pass() -> int:
             with conn.cursor() as cur:
                 cur.execute(
                     """SELECT s.id, s.email, s.phone, s.name, s.address,
-                              s.label, s.pack_allseason, s.manage_token,
+                              s.label, s.pack_allseason, s.daily,
+                              s.paid_cents, s.manage_token,
                               s.renews_at, s.created_at, s.group_id,
                               sc.name AS school_name
                          FROM sentry_subscribers s
@@ -47591,7 +47662,18 @@ def _stormline_renewal_notice_pass() -> int:
             continue
 
         when = datetime.fromtimestamp(renews / 1000, tz=tz).strftime("%B %-d")
-        price = "$21" if r.get("pack_allseason") else "$12"
+        # Their price, not today's. A subscriber who bought at the old rate
+        # renews at the old rate, and this text has to say so.
+        _pc = r.get("paid_cents")
+        if _pc:
+            price = ("$%.2f" % (_pc / 100.0)).replace(".00", "")
+        else:
+            _c = SENTRY_PRICE_CENTS
+            if r.get("pack_allseason"):
+                _c += SENTRY_ALLSEASON_CENTS
+            if r.get("daily"):
+                _c += SENTRY_DAILY_CENTS
+            price = ("$%.2f" % (_c / 100.0)).replace(".00", "")
         where = (r.get("label") or "").strip() or (r.get("address") or "").strip()
         manage = ""
         if r.get("manage_token"):
