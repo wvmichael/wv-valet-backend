@@ -70,6 +70,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import html as _html_module
+import functools
 import json
 import os
 import re
@@ -220,7 +221,7 @@ ROSIE_MISSED_BRIEF_ALERTS_ENABLED = (
 
 # Backend build identity (July 2026). Bumped with every shipped app.py so
 # the Command Center's version light can prove what's actually deployed.
-BACKEND_BUILD = "0702-321"
+BACKEND_BUILD = "0702-322"
 
 # Resend key as a module-level name (July 24, 2026). Two email senders,
 # team invites and Crew welcome emails, referenced this bare name but it
@@ -5540,6 +5541,7 @@ def sitemap_xml():
         ("/sidekick", "0.9"),
         ("/watch", "0.8"),
         ("/met-review", "0.8"),
+        # (the three above drop out below while they are hidden)
         ("/pro", "0.9"),
         ("/forecast", "1.0"),
         ("/crew", "0.7"),
@@ -5555,6 +5557,11 @@ def sitemap_xml():
         ("/privacy", "0.3"),
         ("/gameday/terms", "0.3"),
     ]
+    # Never hand Google a page that redirects away. These come straight
+    # back when SHOW_MET_EVENT_PRODUCTS is switched on.
+    if not SHOW_MET_EVENT_PRODUCTS:
+        _gone = ("/sidekick", "/watch", "/met-review")
+        paths = [(p, pri) for p, pri in paths if p not in _gone]
     urls = "".join(
         "<url><loc>%s%s</loc><priority>%s</priority></url>" % (PUBLIC_BASE_URL, path, pri)
         for path, pri in paths)
@@ -13457,9 +13464,11 @@ WV_HEADER = """<header>
       <a href="/stormline"><b>Stormline</b><i>$1/mo &middot; $12/yr</i></a>
       <a href="/stormlinedaily"><b>Stormline Daily</b><i>$3/mo &middot; $36/yr</i></a>
       <h6>Meteorologists watch your plans</h6>
+<!--WV_EVENTS-->
       <a href="/sidekick"><b>Sidekick</b><i>$5 an event</i></a>
       <a href="/met-review"><b>Met Review</b><i>$19</i></a>
       <a href="/watch"><b>Watch</b><i>$49/day &middot; one Met, one event</i></a>
+<!--/WV_EVENTS-->
       <a href="/pro"><b>Pro</b><i>from $99/mo</i></a>
     </div></div>
   <div class=nl>Weather &#9662;
@@ -13500,9 +13509,11 @@ WV_HEADER = """<header>
    <a href="/forecast">AI Forecast &middot; Free</a>
    <a href="/stormline">Stormline &middot; $1/mo</a>
    <a href="/stormlinedaily">Stormline Daily &middot; $3/mo</a>
+<!--WV_EVENTS-->
    <a href="/sidekick">Sidekick &middot; $5 an event</a>
    <a href="/met-review">Met Review &middot; $19</a>
    <a href="/watch">Watch &middot; $49/event day</a>
+<!--/WV_EVENTS-->
    <a href="/pro">Pro &middot; from $99/mo</a>
    <h6>Company</h6>
    <a href="/home#mets">Our Meteorologists</a>
@@ -13519,9 +13530,11 @@ WV_FOOTER = """<footer>
      <a href="/forecast">AI Forecast</a>
      <a href="/stormline">Stormline</a>
      <a href="/stormlinedaily">Stormline Daily</a>
+<!--WV_EVENTS-->
      <a href="/sidekick">Sidekick</a>
      <a href="/met-review">Met Review</a>
      <a href="/watch">Watch</a>
+<!--/WV_EVENTS-->
      <a href="/pro">Pro</a>
      <a href="/crew">Valet Crew</a></div>
    <div><h6>Weather</h6>
@@ -13747,6 +13760,95 @@ def _sentry_purchase_value(sentry_id) -> float:
         return SENTRY_PRICE_CENTS / 100.0
 
 
+# ═══════════════════════════════════════════════════════════════════
+# The Met-time products: Sidekick, Met Review, Watch   (Nov 21, 2026)
+#
+# HOW TO BRING THEM BACK: change the False below to True and deploy.
+# That is the whole job. Nothing was deleted.
+#
+# All three need a Meteorologist to give up an evening or a whole event
+# day, and right now none of them will. Selling something nobody will
+# deliver is worse than not selling it, so the whole surface is hidden:
+# the nav, the footer, the pricing cards, the homepage picker, the
+# recommendations on the audience pages, and the sitemap. The three page
+# routes redirect to the homepage so an old bookmark or a Google result
+# cannot reach a checkout.
+#
+# The pages, the checkouts, the Met consoles and the database tables all
+# stay exactly where they are. The Met-side tools (GameDay Console, Watch
+# console) are behind a login and are left switched on, so they are ready
+# the day a Met says yes.
+SHOW_MET_EVENT_PRODUCTS = False
+
+# Markup that only appears when the products are on gets wrapped in these.
+# Anything between the two comments is cut out of every page at render
+# time while the switch above is off.
+_HIDE_OPEN = "<!--WV_EVENTS-->"
+_HIDE_CLOSE = "<!--/WV_EVENTS-->"
+_HIDE_RE = re.compile(re.escape(_HIDE_OPEN) + r".*?" + re.escape(_HIDE_CLOSE),
+                      re.DOTALL)
+# And the mirror image, for the wording that only makes sense while they
+# are hidden ("Stormline has its own terms" instead of naming all three).
+_ONLY_OPEN = "<!--WV_NOEVENTS-->"
+_ONLY_CLOSE = "<!--/WV_NOEVENTS-->"
+_ONLY_RE = re.compile(re.escape(_ONLY_OPEN) + r".*?" + re.escape(_ONLY_CLOSE),
+                      re.DOTALL)
+
+# The keys used for these products in WV_TIERS, in the audience "picks"
+# lists, and in the homepage picker's own result map.
+HIDDEN_TIER_KEYS = frozenset()  if SHOW_MET_EVENT_PRODUCTS else frozenset(
+    {"sidekick", "review", "watch"})
+_PICKER_HIDDEN = [] if SHOW_MET_EVENT_PRODUCTS else ["review", "watch", "side"]
+
+
+def _events_off_redirect():
+    """Send a visitor who found an old link back to the homepage.
+
+    Returns None while the products are on, so each route reads as a
+    single guard line and nothing else about it changes.
+    """
+    if SHOW_MET_EVENT_PRODUCTS:
+        return None
+    return redirect("/home", code=302)
+
+
+def _requires_events(fn):
+    """Refuse a checkout for a product we are not selling right now.
+
+    The page routes redirect, but a checkout can be POSTed straight at
+    without ever loading a page, and taking money for an event day no
+    Meteorologist will cover is the one failure worth guarding against.
+    """
+    @functools.wraps(fn)
+    def _guard(*args, **kwargs):
+        if not SHOW_MET_EVENT_PRODUCTS:
+            return jsonify({"ok": False, "error": "not-available",
+                            "message": ("This one is paused right now. "
+                                        "Email hello@weathervalet.ai and we "
+                                        "will tell you the moment it is back.")
+                            }), 403
+        return fn(*args, **kwargs)
+    return _guard
+
+
+def _apply_product_visibility(html: str) -> str:
+    """Cut the hidden products out of a rendered page, or leave it be.
+
+    Also answers the two questions the page scripts ask: are the products
+    on, and which picker keys should be pruned.
+    """
+    if SHOW_MET_EVENT_PRODUCTS:
+        html = (html.replace(_HIDE_OPEN, "").replace(_HIDE_CLOSE, ""))
+        html = _ONLY_RE.sub("", html)
+    else:
+        html = _HIDE_RE.sub("", html)
+        html = (html.replace(_ONLY_OPEN, "").replace(_ONLY_CLOSE, ""))
+    return (html
+            .replace("__WV_EVENTS_ON__",
+                     "true" if SHOW_MET_EVENT_PRODUCTS else "false")
+            .replace("__WV_HIDDEN_PICKS__", json.dumps(_PICKER_HIDDEN)))
+
+
 def wv_shell(page: str) -> str:
     """Drop the shared tokens, header and footer into a page constant.
 
@@ -13758,6 +13860,8 @@ def wv_shell(page: str) -> str:
            .replace("__WV_TOKENS__", WV_TOKENS)
            .replace("__WV_HEADER__", WV_HEADER)
            .replace("__WV_FOOTER__", WV_FOOTER))
+    # After the header and footer are in, so their links are reachable too.
+    out = _apply_product_visibility(out)
     if META_PIXEL_ID and "</head>" in out and "fbevents.js" not in out:
         out = out.replace("</head>", META_PIXEL + "\n</head>", 1)
     return out
@@ -13782,7 +13886,7 @@ ul{padding-left:20px}li{margin-bottom:7px}
 </style></head><body>
 __WV_HEADER__
 <div class=wrap>
-<a class=back href="/sidekick">&larr; Back to WeatherValet Sidekick</a>
+<!--WV_EVENTS--><a class=back href="/sidekick">&larr; Back to WeatherValet Sidekick</a><!--/WV_EVENTS--><!--WV_NOEVENTS--><a class=back href="/home">&larr; Back to WeatherValet</a><!--/WV_NOEVENTS-->
 <h1>WeatherValet Sidekick: Terms and Text Message Program</h1>
 <p class=eff>Effective August 17, 2026. These terms cover WeatherValet Sidekick passes specifically and
 sit alongside the general <a href="/terms">WeatherValet Terms of Service</a>
@@ -14253,6 +14357,9 @@ def sidekick_page():
     for a weather company in a country that holds fairs, weddings, races and
     festivals all year.
     """
+    off = _events_off_redirect()
+    if off:
+        return off
     return wv_shell(_SIDEKICK_PAGE.replace("<!--WV_GAMEPICKER-->",
                                            _gameday_picker_html()))
 
@@ -14274,6 +14381,7 @@ def _gameday_checkout_preflight():
 
 
 @app.post("/api/v1/gameday/checkout")
+@_requires_events
 def gameday_checkout():
     data = request.get_json(silent=True) or {}
     name = (data.get("name") or "").strip()[:120]
@@ -17501,8 +17609,7 @@ def terms_page():
     return _doc("Terms of Service - WeatherValet",
                 "The plain-language terms for using WeatherValet.",
                 """""" + TERMS_BODY + """
-<div class=note><b>Buying a specific product?</b> Stormline, Sidekick and Watch each have
-their own text message terms, including message frequency, STOP and HELP, and what happens
+<div class=note><b>Buying a specific product?</b> <!--WV_EVENTS-->Stormline, Sidekick and Watch each have their own text message terms, <!--/WV_EVENTS--><!--WV_NOEVENTS-->Stormline has its own text message terms, <!--/WV_NOEVENTS-->including message frequency, STOP and HELP, and what happens
 when a carrier does not deliver.
 <a href="/gameday/terms">Read the text message terms</a>.</div>""")
 
@@ -17552,7 +17659,7 @@ h2{font-size:clamp(24px,4vw,34px);font-weight:900;letter-spacing:-.025em;color:#
 __WV_HEADER__
 <div class=head><div class=wrap>
   <h1>Pricing</h1>
-  <p class=lede>Under $99, robots relay and Meteorologists help one date at a time.
+  <p class=lede><!--WV_EVENTS-->Under $99, robots relay and Meteorologists help one date at a time.<!--/WV_EVENTS--><!--WV_NOEVENTS-->Under $99, robots watch your address day and night.<!--/WV_NOEVENTS-->
   At $99, your Meteorologist never stops.</p>
 </div></div>
 
@@ -17579,6 +17686,7 @@ __WV_HEADER__
 <section class="sec s-deep"><div class=wrap>
   <p class=robot>Meteorologists watch your plans</p>
   <div class=tiers>
+<!--WV_EVENTS-->
     <div class=tier><div class=t>Sidekick</div><div class=p>$5 an event</div>
       <p>The Meteorologist is watching the big day. You're on the list.</p>
       <ul><li>Shared coverage, which is why it is $2 a day</li>
@@ -17596,6 +17704,7 @@ __WV_HEADER__
       <li>Outlook the night before, live messages through the window</li>
       <li>Book at least a day ahead</li></ul>
       <a class=go href="/watch">Book a day &rarr;</a></div>
+<!--/WV_EVENTS-->
     <div class=tier><div class=t>Pro</div><div class=p>from $99/month</div>
       <p>Your own Meteorologist, every day, whenever weather affects your plans.</p>
       <ul><li>Daily written briefs for each location</li><li>Message a Meteorologist any time</li>
@@ -17610,14 +17719,21 @@ __WV_HEADER__
 <section class="sec s-black"><div class=wrap>
   <h2>Straight answers about price</h2>
   <div class=faq>
+<!--WV_EVENTS-->
   <p><b>Why is Stormline cheap and Watch expensive?</b><br>Stormline is software relaying
   official warnings, so it costs the same whether ten people use it or ten thousand. Watch is
   one Meteorologist's whole day, for one buyer.</p>
   <p><b>Why is Sidekick $2 a day when Watch is $49?</b><br>Because you are sharing the
   Meteorologist. One person covers the whole town that day and everyone who bought in gets the
   same messages. Watch is yours alone.</p>
+<!--/WV_EVENTS-->
+<!--WV_NOEVENTS-->
+  <p><b>Why is Stormline a dollar a month and Pro $99?</b><br>Stormline is software relaying
+  official warnings, so it costs the same whether ten people use it or ten thousand. Pro is a
+  Meteorologist's attention, every day, on your places.</p>
+<!--/WV_NOEVENTS-->
   <p><b>Do prices renew?</b><br>Stormline and Stormline Daily renew yearly. Pro is monthly.
-  Sidekick, Met Review and Watch are one-time. Cancel any time.</p>
+  <!--WV_EVENTS-->Sidekick, Met Review and Watch are one-time. <!--/WV_EVENTS-->Cancel any time.</p>
   <p><b>Is there a contract?</b><br>No. Everything is cancel-any-time and refundable before
   coverage begins.</p>
   </div>
@@ -17936,10 +18052,12 @@ __WV_HEADER__
   <h2>When free isn't enough</h2>
   <p class=sub>This is a machine reading numbers. Everything below is a person reading the sky.</p>
   <div class=up>
+<!--WV_EVENTS-->
     <div class=card><b>Met Review</b><div class=p>$19 once</div>
       <p>A Meteorologist studies your exact date and place and writes you back. One answer,
       from a human, about your day.</p>
       <a href="/met-review">Get a review &rarr;</a></div>
+<!--/WV_EVENTS-->
     <div class=card><b>Stormline</b><div class=p>$1/month</div>
       <p>Official warnings for one exact address, all year. Texts with radar, a phone call for
       tornadoes, and a text when the warning expires.</p>
@@ -17986,8 +18104,10 @@ document.getElementById('a-go').addEventListener('click', function(){
         u.innerHTML='<b>This one is genuinely uncertain.</b>'
           +'<p>'+esc(j.why.join(', and ').replace(/^./,function(c){return c.toUpperCase();}))
           +'. A machine reading numbers cannot tell you which way it breaks. '
-          +'A Meteorologist can.</p>'
-          +'<a href="/met-review">Ask a Meteorologist &middot; $19 &rarr;</a>';
+          +'A Meteorologist can.</p>';
+        if (__WV_EVENTS_ON__) {
+          u.innerHTML += '<a href="/met-review">Ask a Meteorologist &middot; $19 &rarr;</a>';
+        }
         u.style.display='block';
       } else { u.style.display='none'; u.innerHTML=''; }
       tk.style.display='block';
@@ -18373,6 +18493,7 @@ AUDIENCES = {
         ],
         "picks_title": "What most families end up with",
         "picks": ["stormline", "daily", "review"],
+        "quiet": {"picks": ["stormline", "daily", "pro"]},
         "close_title": "One dollar a month",
         "close": "Stormline is a dollar a month, $12 a year, for one address, and another "
                  "dollar a month for every place you add. Keep your free phone alerts too. "
@@ -18398,6 +18519,25 @@ AUDIENCES = {
         ],
         "picks_title": "How the day usually gets covered",
         "picks": ["review", "watch", "forecast"],
+        "quiet": {
+            "scenarios": [
+                ("Ten days out: do we rent the tent?",
+                 "That is a $1,400 question. The free forecast gives you the pattern today. A "
+                 "Pro Meteorologist gives you a person's read on it, and keeps reading it every "
+                 "morning as the day gets closer."),
+                ("On the day: do we move the ceremony up?",
+                 "Put a Stormline on the venue address and it texts you the moment an official "
+                 "warning covers that exact spot, with a phone call for a tornado warning. With "
+                 "140 people under a rented tent, that is the one you cannot miss."),
+                ("What about the rehearsal, the setup, the drive?",
+                 "Tell your Pro Meteorologist what the weekend looks like. They watch it with "
+                 "that in mind, not as a generic forecast for your county."),
+            ],
+            "picks": ["forecast", "stormline", "pro"],
+            "close": "If a rained-out event costs you money more than once a year, Pro puts a "
+                     "Meteorologist on every one of them for $99 a month - not just the day you "
+                     "remembered to book one.",
+        },
         "close_title": "Photographers, planners, venues and caterers",
         "close": "If a rained-out event costs you money more than once a year, Pro is cheaper "
                  "than booking Watch every time. Two Watch days a month already costs $98.",
@@ -18423,6 +18563,7 @@ AUDIENCES = {
         ],
         "picks_title": "What growers use",
         "picks": ["pro", "stormline", "review"],
+        "quiet": {"picks": ["pro", "stormline", "daily"]},
         "close_title": "Your Meteorologist should know your market",
         "close": "Nowcasting is local. Somebody who's never worked western Kansas will give you "
                  "a competent regional forecast and blow the timing. We staff Meteorologists who "
@@ -18450,6 +18591,7 @@ AUDIENCES = {
         ],
         "picks_title": "What crews run on",
         "picks": ["pro", "review", "stormline"],
+        "quiet": {"picks": ["pro", "stormline", "daily"]},
         "close_title": "The math, plainly",
         "close": "Pro is $99 a month for one person and one location, $39 for each person after "
                  "and $49 for each location. A five-person crew works out to $255. One ruined "
@@ -18475,6 +18617,7 @@ AUDIENCES = {
         ],
         "picks_title": "What agencies use",
         "picks": ["pro", "watch", "stormline"],
+        "quiet": {"picks": ["pro", "stormline", "daily"]},
         "close_title": "One thing we will always say",
         "close": "WeatherValet is never a replacement for the National Weather Service. If an "
                  "official warning is issued, that comes first, every time. What we add is a "
@@ -18550,6 +18693,11 @@ def audience_page(slug: str):
     a = AUDIENCES.get((slug or "").strip().lower())
     if not a:
         return ("<h1>Not found</h1><p><a href=\"/home\">Back to WeatherValet</a></p>", 404)
+    # While the Met-time products are hidden, an audience can swap in its
+    # own wording and recommendations. Flip SHOW_MET_EVENT_PRODUCTS back on
+    # and the originals above are what renders again.
+    if HIDDEN_TIER_KEYS and a.get("quiet"):
+        a = {**a, **a["quiet"]}
     scen = "".join(
         "<div class=sc><b>%s</b><p>%s</p></div>" % (_html_escape(t), _html_escape(d))
         for t, d in a["scenarios"])
@@ -18558,7 +18706,7 @@ def audience_page(slug: str):
         '<a href="%s">See %s &rarr;</a></div>'
         % (_html_escape(WV_TIERS[k][0]), _html_escape(WV_TIERS[k][1]),
            _html_escape(WV_TIERS[k][3]), WV_TIERS[k][2], _html_escape(WV_TIERS[k][0]))
-        for k in a["picks"])
+        for k in a["picks"] if k not in HIDDEN_TIER_KEYS)
     page = (_AUD_PAGE
             .replace("__TITLE__", _html_escape(a["eyebrow"] + " - WeatherValet"))
             .replace("__DESC__", _html_escape(a["lede"][:180]))
@@ -27661,11 +27809,17 @@ def pro_page():
 def met_review_page():
     """Met Review finally has a page of its own instead of living inside
     the old single-page app."""
+    off = _events_off_redirect()
+    if off:
+        return off
     return wv_shell(_MET_REVIEW_PAGE.replace("__AV_MET__", _met_img("joe", 22)))
 
 
 @app.get("/watch")
 def watch_page():
+    off = _events_off_redirect()
+    if off:
+        return off
     return wv_shell(_WATCH_PAGE)
 
 
@@ -27688,6 +27842,7 @@ place. Your Meteorologist sends the outlook the evening before.</p>
 
 
 @app.post("/api/v1/watch/checkout")
+@_requires_events
 def watch_checkout():
     """Buy one Meteorologist-watched event window."""
     data = request.get_json(silent=True) or {}
@@ -28052,7 +28207,12 @@ h1 .way .swash{position:absolute;left:-1%;bottom:-.20em;width:91%;height:auto;
 .prompt{font-size:clamp(15px,2vw,18.5px);font-weight:700;color:#fff;letter-spacing:.01em;
   margin:0 auto 18px;max-width:1000px;text-align:center;opacity:.94}
 .grid{display:grid;grid-template-columns:1fr;gap:24px;max-width:1000px;margin:0 auto}
-@media(min-width:760px){.grid{grid-template-columns:1fr 1fr;gap:34px 40px}}
+@media(min-width:760px){.grid{grid-template-columns:1fr 1fr;gap:34px 40px}
+  /* An odd number of choices leaves the last one stranded in a two-up
+     grid, which reads as a layout bug rather than a choice. Let it take
+     the whole row. Self-correcting: with an even count it does nothing,
+     so this stays right whether there are three choices or four. */
+  .grid .box:last-child:nth-child(odd){grid-column:1 / -1}}
 /* These are the only thing on the first screen you are meant to press, so
    they need to look pressable: real separation between them, a defined
    edge, a resting shadow, and an arrow that says "this goes somewhere". */
@@ -28348,8 +28508,8 @@ __WV_HEADER__
 <section class=s-deep id=tiers>
  <div class=wrap>
   <div class=kicker>Everything we do</div>
-  <h2>Seven ways in. Pick one.</h2>
-  <p class=sub>Under $99, robots relay and Meteorologists help one date at a time.
+  <h2><!--WV_EVENTS-->Seven<!--/WV_EVENTS--><!--WV_NOEVENTS-->Five<!--/WV_NOEVENTS--> ways in. Pick one.</h2>
+  <p class=sub><!--WV_EVENTS-->Under $99, robots relay and Meteorologists help one date at a time.<!--/WV_EVENTS--><!--WV_NOEVENTS-->Under $99, robots watch your address day and night.<!--/WV_NOEVENTS-->
   At $99, your Meteorologist never stops.</p>
 
   <p class=robot>Robots watch addresses</p>
@@ -28357,7 +28517,7 @@ __WV_HEADER__
     <div class=tier><div class=t>AI Forecast</div><div class=p>Free</div>
       <p>Ask once. Get an answer in seconds. It's AI, and we'll never pretend otherwise.</p>
       <a class=go href="/forecast">Ask it now &rarr;</a></div>
-    <div class=tier><div class=t>Stormline</div><div class=p>$12/year</div>
+    <div class=tier><div class=t>Stormline</div><div class=p>$1/month<i>$12 a year</i></div>
       <p>You don't watch the weather. Stormline watches your address. Warning texts with radar,
       a phone call for tornadoes, a text when the warning expires.</p>
       <a class=go href="/stormline">Put a Stormline on it &rarr;</a></div>
@@ -28368,6 +28528,7 @@ __WV_HEADER__
 
   <p class=robot>Meteorologists watch your plans</p>
   <div class=tiers>
+<!--WV_EVENTS-->
     <div class=tier><div class=t>Sidekick</div><div class=p>$5 an event</div>
       <p>The Meteorologist is watching the big day. You're on the list.</p>
       <a class=go href="/sidekick">See the days covered</a></div>
@@ -28377,6 +28538,7 @@ __WV_HEADER__
     <div class=tier><div class=t>Watch</div><div class=p>$49/event day</div>
       <p>One Meteorologist. One event. Nobody else on the thread.</p>
       <a class=go href="/watch">Book a day &rarr;</a></div>
+<!--/WV_EVENTS-->
     <div class=tier><div class=t>Pro</div><div class=p>from $99/month</div>
       <p>Your own Meteorologist, every day, whenever weather affects your plans.</p>
       <a class=go href="/pro">Build my plan &rarr;</a></div>
@@ -28403,6 +28565,9 @@ __WV_HEADER__
     try{window.localStorage.setItem(KEY,k);}catch(e){}
   }
   var h1=document.getElementById('h1'),lede=document.getElementById('lede');
+  // Products we are not selling right now. Server-filled; empty when they
+  // are switched back on, and then the tree below runs exactly as written.
+  var WV_HIDE=__WV_HIDDEN_PICKS__;
   var T={start:[
    {i:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><rect x="3" y="5" width="18" height="16" rx="2.5"/><path d="M8 3v4M16 3v4M3 10h18"/></svg>',t:"I need a forecast for one day coming up",s:"A wedding, a trip, outdoor plans",go:"forecast"},
    {i:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3 11l9-7 9 7"/><path d="M5.5 9.5V20h13V9.5"/><path d="M10 20v-5h4v5"/></svg>',t:"I want someone watching a place I care about",s:"My house, Mom's house, the shop",go:"place"},
@@ -28426,6 +28591,15 @@ __WV_HEADER__
    watch:{n:"Watch",p:"$49/event day",k:"One Meteorologist. One event. Nobody else on the thread.",c:"Book a day",u:"/watch"},
    pro:{n:"Pro",p:"from $99/month",k:"Your own Meteorologist, every day, whenever weather affects your plans.",c:"Build my plan",u:"/pro"}};
   var trail=[];
+  // An answer is live if it is not a hidden product, and -- when it opens
+  // another question -- if that question still has a live answer of its own.
+  function live(node){
+    return (T[node]||[]).filter(function(o){
+      if(WV_HIDE.indexOf(o.go)!==-1)return false;
+      if(T[o.go])return live(o.go).length>0;
+      return true;
+    });
+  }
   function esc(t){var d=document.createElement('div');d.textContent=t||'';return d.innerHTML;}
   function crumb(){return trail.length?'<div class=crumb>&#10003; '+esc(trail[trail.length-1])+'</div>':'';}
   function glide(){
@@ -28437,7 +28611,7 @@ __WV_HEADER__
     // read as information; with the question they read as a choice.
     stage.innerHTML=crumb()
       +(node==='start'?'<div class=prompt>What do you need weather for?</div>':'')
-      +'<div class=grid id=g>'+T[node].map(function(o){
+      +'<div class=grid id=g>'+live(node).map(function(o){
       return '<button class=box data-go="'+o.go+'" data-l="'+esc(o.t)+'">'
         +'<span class=aura></span><span class=ico>'+o.i+'</span>'
         +'<b>'+esc(o.t)+'</b><i>'+esc(o.s)+'</i></button>';}).join('')+'</div>'
@@ -28478,12 +28652,16 @@ __WV_HEADER__
       h1.innerHTML='Your Weather. <span class=way>Your Way.__BRUSH__</span>';
       lede.textContent="From a quick AI forecast to your own Meteorologist, we'll handle as much, or as little, of the weather as you want.";
     }
-    if(R[node])reveal(node);else opts(node);
+    if(R[node]){reveal(node);if(trail.length)glide();return;}
+    var answers=live(node);
+    // A question with one answer left is not a question. Go straight through.
+    if(node!=='start'&&answers.length===1){go(answers[0].go);return;}
+    opts(node);
     if(trail.length)glide();
   }
   // Returning visitor: the page is already unlocked and we offer the thing
   // they looked at last time, without assuming it is still what they want.
-  if(saved && R[saved]){
+  if(saved && R[saved] && WV_HIDE.indexOf(saved)===-1){
     unlock();
     document.body.classList.add('returning');
     var wb=document.getElementById('wb');
