@@ -221,7 +221,7 @@ ROSIE_MISSED_BRIEF_ALERTS_ENABLED = (
 
 # Backend build identity (July 2026). Bumped with every shipped app.py so
 # the Command Center's version light can prove what's actually deployed.
-BACKEND_BUILD = "0702-322"
+BACKEND_BUILD = "0702-324"
 
 # Resend key as a module-level name (July 24, 2026). Two email senders,
 # team invites and Crew welcome emails, referenced this bare name but it
@@ -278,6 +278,32 @@ PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "http://localhost:8080")
 
 # Where customers came from — used for the success/cancel redirect URLs.
 FRONTEND_BASE_URL = os.environ.get("FRONTEND_BASE_URL", "http://localhost:8000")
+
+
+def _auth_link_base() -> str:
+    """Where a sign-in link must point: at THIS app.
+
+    Nov 29, 2026. Every magic link — sign in, password reset, new account,
+    team invite — used to be built from FRONTEND_BASE_URL. On this
+    deployment that is the OLD single-page app, so every link anyone was
+    ever emailed landed there. The old app did its own thing with the
+    token and dropped people on its own workspace page, and nobody ever
+    arrived at the portal this app serves. Michael could not get into his
+    own Command Center; every subscriber we created by hand had the same
+    experience and no reason to mention it.
+
+    Only this app can consume the token (see the ?auth=verify handler at
+    the root), so the link has to carry this app's own address.
+    PUBLIC_BASE_URL is that address. AUTH_LINK_BASE_URL overrides it if
+    the two ever need to be told apart.
+    """
+    for candidate in (os.environ.get("AUTH_LINK_BASE_URL"),
+                      os.environ.get("PUBLIC_BASE_URL"),
+                      os.environ.get("FRONTEND_BASE_URL")):
+        base = (candidate or "").strip().rstrip("/")
+        if base.startswith("https://"):
+            return base
+    return "https://weathervalet.ai"
 
 # Postgres connection URL. Render auto-injects DATABASE_URL when a
 # Postgres service is linked to a web service via the Render dashboard.
@@ -6155,7 +6181,7 @@ def auth_request_magic_link():
     # URL pattern: /?auth=verify&token=<raw>&intent=<sign-in|password-reset>
     # The intent is what the frontend reads to know whether to show
     # "set new password" form after verify, or just sign the user in.
-    magic_link_url = f"{base}/?auth=verify&token={raw_token}&intent={intent}"
+    magic_link_url = f"{_auth_link_base()}/?auth=verify&token={raw_token}&intent={intent}"
 
     # Send the email (or log it via stub during development)
     _send_magic_link_email(email, magic_link_url, intent=intent)
@@ -10268,7 +10294,7 @@ def boone_trial_signup():
                        VALUES (%s, %s, %s, %s, %s)""",
                     (token_hash, user_id, now, now + MAGIC_LINK_TTL_SECONDS, "boone-trial"),
                 )
-            magic_link_url = f"{base}/?auth=verify&token={raw_token}&intent=new-account"
+            magic_link_url = f"{_auth_link_base()}/?auth=verify&token={raw_token}&intent=new-account"
 
         # Send the user their welcome (outside the txn).
         _send_magic_link_email(email, magic_link_url, intent="new-account",
@@ -10805,7 +10831,7 @@ def stripe_webhook_v2():
                                VALUES (%s, %s, %s, %s, %s)""",
                             (token_hash, user_id, now, now + MAGIC_LINK_TTL_SECONDS, "stripe-webhook"),
                         )
-                magic_link_url = f"{base}/?auth=verify&token={raw_token}&intent=new-account"
+                magic_link_url = f"{_auth_link_base()}/?auth=verify&token={raw_token}&intent=new-account"
                 _send_magic_link_email(email, magic_link_url, intent="new-account",
                                        subscriber_tier=tier_key)
 
@@ -18419,7 +18445,7 @@ def crew_signup():
                             (hash_token(raw_token), user_id, now_ts(),
                              now_ts() + MAGIC_LINK_TTL_SECONDS, "crew-signup"))
         _send_magic_link_email(email,
-                               f"{base}/?auth=verify&token={raw_token}&intent=new-account",
+                               f"{_auth_link_base()}/?auth=verify&token={raw_token}&intent=new-account",
                                intent="new-account")
     except Exception as e:
         print(f"[crew-signup] magic link failed for {email}: {e!r}", flush=True)
@@ -18801,12 +18827,19 @@ __WV_HEADER__
     <label for=s-email>Email</label><input id=s-email type=email autocomplete=email>
     <label for=s-pass>Password</label><input id=s-pass type=password autocomplete=current-password>
     <button class=go id=go-pw>Sign in</button>
+    <p class=hint style="text-align:center;margin-top:15px">
+      <a href="#" id=forgot><b>Forgot your password?</b></a></p>
   </div>
 
   <div id=pane-link style="display:none">
+    <div id=reset-head style="display:none;background:rgba(30,107,255,.10);
+      border:1px solid rgba(126,182,255,.3);border-radius:10px;padding:13px 15px;
+      margin-bottom:16px;font-size:14.5px;line-height:1.55;color:#C4D3EC">
+      <b style="color:#fff">Resetting your password.</b> Enter your email and we will send you
+      a link. Open it and you can set a new password right there.</div>
     <label for=s-email2>Email</label><input id=s-email2 type=email autocomplete=email>
     <button class=go id=go-link>Email me a sign-in link</button>
-    <p class=hint>No password needed. We'll send a link that signs you in.</p>
+    <p class=hint id=link-hint>No password needed. We'll send a link that signs you in.</p>
   </div>
 
   <div id=err class=err></div>
@@ -18823,15 +18856,39 @@ _SIGNIN_SCRIPT = """<script>
   var err=document.getElementById('err'), ok=document.getElementById('ok'), ws=document.getElementById('ws');
   function show(el,msg){ el.innerHTML=msg; el.style.display='block'; }
   function hideAll(){ err.style.display='none'; ok.style.display='none'; ws.style.display='none'; }
+  // Resetting and signing in use the same emailed link; only the landing
+  // page differs. A reset link lands on /portal-setup, where you actually
+  // get to type a new password, so the two are kept apart here.
+  var resetMode=false;
+  function setReset(on){
+    resetMode=on;
+    document.getElementById('reset-head').style.display = on ? 'block' : 'none';
+    document.getElementById('link-hint').style.display = on ? 'none' : 'block';
+    document.getElementById('go-link').textContent =
+      on ? 'Email me a reset link' : 'Email me a sign-in link';
+  }
+  function showLinkPane(){
+    document.getElementById('tab-link').className='tab on';
+    document.getElementById('tab-pw').className='tab';
+    document.getElementById('pane-link').style.display='block';
+    document.getElementById('pane-pw').style.display='none'; hideAll();
+  }
   document.getElementById('tab-pw').addEventListener('click',function(){
     this.className='tab on'; document.getElementById('tab-link').className='tab';
     document.getElementById('pane-pw').style.display='block';
     document.getElementById('pane-link').style.display='none'; hideAll();
+    setReset(false);
   });
   document.getElementById('tab-link').addEventListener('click',function(){
-    this.className='tab on'; document.getElementById('tab-pw').className='tab';
-    document.getElementById('pane-link').style.display='block';
-    document.getElementById('pane-pw').style.display='none'; hideAll();
+    showLinkPane(); setReset(false);
+  });
+  document.getElementById('forgot').addEventListener('click',function(e){
+    e.preventDefault();
+    // Carry the address over so nobody types it twice.
+    var typed=document.getElementById('s-email').value.trim();
+    if(typed){ document.getElementById('s-email2').value=typed; }
+    showLinkPane(); setReset(true);
+    document.getElementById('s-email2').focus();
   });
   var WS_HINT={met:'Post queue, briefs and subscriber threads',
     admin:'Find any customer, run a test', sales:'Prospects and your pipeline',
@@ -18867,8 +18924,8 @@ _SIGNIN_SCRIPT = """<script>
         btn.disabled=false; btn.textContent='Sign in';
         if(res.j&&res.j.ok){ route(res.j); return; }
         if(res.s===429){ show(err,'Too many tries. Wait a few minutes, or use the email link instead.'); return; }
-        show(err,'That email and password did not match. If you have never set a password, '
-          +'use <b>Email me a link</b> above.');
+        show(err,'That email and password did not match. Use <b>Forgot your password?</b> '
+          +'below and we will email you a link to set a new one.');
      }).catch(function(){
         btn.disabled=false; btn.textContent='Sign in';
         show(err,'Network problem. Try again.');
@@ -18880,19 +18937,23 @@ _SIGNIN_SCRIPT = """<script>
     if(!email||email.indexOf('@')<1){ show(err,'Enter the email on your account.'); return; }
     btn.disabled=true; btn.textContent='Sending...';
     fetch('/api/v1/auth/request-magic-link',{method:'POST',headers:{'Content-Type':'application/json'},
-      credentials:'include',body:JSON.stringify({email:email})})
+      credentials:'include',body:JSON.stringify({email:email,
+        intent: resetMode ? 'password-reset' : 'sign-in'})})
      .then(function(r){ return r.json().then(function(j){ return {s:r.status,j:j}; }); })
      .then(function(res){
-        btn.disabled=false; btn.textContent='Email me a sign-in link';
+        btn.disabled=false;
+        btn.textContent = resetMode ? 'Email me a reset link' : 'Email me a sign-in link';
         if(res.s===429){ show(err,'That is a lot of links. Give it a few minutes.'); return; }
         // The API answers the same way whether or not the account exists, so
         // we say the same thing. Confirming an address exists would let
         // anyone check who has an account.
         document.getElementById('pane-link').style.display='none';
-        show(ok,'<b>Check your email.</b><br>If that address has an account, a sign-in link is '
-          +'on its way. It is good for a limited time and can only be used once.');
+        show(ok,'<b>Check your email.</b><br>If that address has an account, a '
+          +(resetMode ? 'link to set a new password' : 'sign-in link')
+          +' is on its way. It is good for a limited time and can only be used once.');
      }).catch(function(){
-        btn.disabled=false; btn.textContent='Email me a sign-in link';
+        btn.disabled=false;
+        btn.textContent = resetMode ? 'Email me a reset link' : 'Email me a sign-in link';
         show(err,'Network problem. Try again.');
      });
   });
@@ -20533,7 +20594,7 @@ def admin_employees_save():
                                 (hash_token(raw), uid, now_ts(),
                                  now_ts() + MAGIC_LINK_TTL_SECONDS))
             _send_magic_link_email(email,
-                                   f"{base}/?auth=verify&token={raw}&intent=new-account",
+                                   f"{_auth_link_base()}/?auth=verify&token={raw}&intent=new-account",
                                    intent="new-account")
             sent = True
         except Exception as e:
@@ -31402,7 +31463,7 @@ def admin_nudge_user(user_id):
         return jsonify({"ok": False, "error": "token-failed"}), 500
 
     base_url = os.environ.get("FRONTEND_BASE_URL", "https://weathervalet.ai").rstrip("/")
-    magic_link_url = f"{base_url}/?auth=verify&token={raw_token}&intent=new-account"
+    magic_link_url = f"{_auth_link_base()}/?auth=verify&token={raw_token}&intent=new-account"
 
     subject = "Quick step: set your morning brief delivery time"
     first_name = (sub.get("name") or "").split(" ")[0] or "there"
@@ -31521,7 +31582,7 @@ def admin_nudge_user_sms(user_id):
         return jsonify({"ok": False, "error": "token-failed"}), 500
 
     base_url = os.environ.get("FRONTEND_BASE_URL", "https://weathervalet.ai").rstrip("/")
-    magic_link_url = f"{base_url}/?auth=verify&token={raw_token}&intent=new-account"
+    magic_link_url = f"{_auth_link_base()}/?auth=verify&token={raw_token}&intent=new-account"
 
     # Short SMS-friendly body. The magic link does the heavy lifting.
     first_name = (sub.get("name") or "").split(" ")[0] or "there"
@@ -33327,7 +33388,7 @@ def admin_add_paying_subscriber():
                     (hash_token(raw), user_id, now_s,
                      now_s + 14 * 24 * 3600, "admin-add-subscriber"))
         base = os.environ.get("FRONTEND_BASE_URL", "https://weathervalet.ai").rstrip("/")
-        link = f"{base}/?auth=verify&token={raw}&intent=new-account"
+        link = f"{_auth_link_base()}/?auth=verify&token={raw}&intent=new-account"
         link_sent = bool(_send_magic_link_email(email, link, intent="new-account"))
     except Exception as e:
         print(f"[admin-add-sub] welcome link failed for {email}: {e!r}", flush=True)
@@ -36419,7 +36480,7 @@ def me_team_invite():
                      now_seconds + seven_days_seconds, "team-invite"),
                 )
         base = os.environ.get("FRONTEND_BASE_URL", "https://weathervalet.ai")
-        magic_link_url = f"{base}/?auth=verify&token={raw_token}&intent=team-invite"
+        magic_link_url = f"{_auth_link_base()}/?auth=verify&token={raw_token}&intent=team-invite"
         primary_name = user.get("name") or "your team lead"
         if _send_team_invite_email(member_email, magic_link_url,
                                    primary_name=primary_name,
@@ -36559,7 +36620,7 @@ def _send_membership_invite(membership_id: int) -> bool:
                      now_seconds + seven_days_seconds, "team-invite-resend"),
                 )
         base = os.environ.get("FRONTEND_BASE_URL", "https://weathervalet.ai")
-        magic_link_url = f"{base}/?auth=verify&token={raw_token}&intent=team-invite"
+        magic_link_url = f"{_auth_link_base()}/?auth=verify&token={raw_token}&intent=team-invite"
         primary_name = row.get("primary_name") or "your team lead"
         member_name = row.get("member_name") or "there"
         if _send_team_invite_email(row["member_email"], magic_link_url,
@@ -50345,7 +50406,7 @@ def crew_apply_submit():
                     )
                 print(f"[crew-apply] crew role granted + approved for user_id={applicant_user_id}", flush=True)
             base = os.environ.get("FRONTEND_BASE_URL", "https://weathervalet.ai")
-            magic_link_url = f"{base}/?auth=verify&token={raw_token}&intent=new-account"
+            magic_link_url = f"{_auth_link_base()}/?auth=verify&token={raw_token}&intent=new-account"
             print(f"[crew-apply] calling _send_crew_welcome_email for {email}", flush=True)
             try:
                 send_result = _send_crew_welcome_email(email, magic_link_url,
@@ -50850,7 +50911,7 @@ def admin_crew_approve(app_id):
                     (token_hash, user_id, now_sec,
                      now_sec + MAGIC_LINK_TTL_SECONDS, "crew-approval"),
                 )
-        magic_link_url = f"{base}/?auth=verify&token={raw_token}&intent=new-account"
+        magic_link_url = f"{_auth_link_base()}/?auth=verify&token={raw_token}&intent=new-account"
         _send_magic_link_email(email, magic_link_url, intent="new-account")
 
         print(f"[crew-approve] application={app_id} user={user_id} approved by admin={user['id']}", flush=True)
