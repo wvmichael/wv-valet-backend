@@ -221,7 +221,7 @@ ROSIE_MISSED_BRIEF_ALERTS_ENABLED = (
 
 # Backend build identity (July 2026). Bumped with every shipped app.py so
 # the Command Center's version light can prove what's actually deployed.
-BACKEND_BUILD = "0702-325"
+BACKEND_BUILD = "0702-326"
 
 # Resend key as a module-level name (July 24, 2026). Two email senders,
 # team invites and Crew welcome emails, referenced this bare name but it
@@ -21629,6 +21629,38 @@ __ADMIN_NAV__
       </div>
     </div>
   </div>
+  <div class=addwrap>
+    <div class=addhead id=teamtoggle>
+      <div><b>Add a person to someone's account</b>
+      <i>For a subscriber who paid for two or three people and only one ever got
+      set up. The person you add starts getting briefs and alerts straight away.</i></div>
+      <span id=teamtoggletxt>Open</span>
+    </div>
+    <div class=addbody id=teambody>
+      <div class=fgrid>
+        <div class="f fwide"><label for=t-owner>Whose account?</label>
+          <input id=t-owner type=email placeholder="ANDREW.FLANAGIN@FBFS.COM">
+          <span class=hint>The email of the person already paying.</span></div>
+        <div class=f><label for=t-name>Their name</label>
+          <input id=t-name placeholder="Ashley Wright"></div>
+        <div class=f><label for=t-email>Their email</label>
+          <input id=t-email type=email placeholder="ashley@example.com"></div>
+        <div class=f><label for=t-phone>Their mobile (optional)</label>
+          <input id=t-phone type=tel placeholder="785-555-0123"></div>
+        <div class=f><label for=t-seats>People this account pays for</label>
+          <input id=t-seats type=number min=1 max=20 placeholder="leave blank">
+          <span class=hint>Only fill this in if the recorded number is wrong.</span></div>
+      </div>
+      <label class=addcons><input type=checkbox id=t-consent>
+        <span>The account holder confirms this person agreed to be texted at that
+        number. Required before we can send them anything by SMS.</span></label>
+      <div class=addfoot>
+        <span class=price id=t-price>They get the account's address, its Meteorologist,
+        and their own sign-in link.</span>
+        <button class=addgo id=t-go>Add them</button>
+      </div>
+    </div>
+  </div>
   <div class=bar2>
     <input id=q placeholder="Filter by name, email, phone or address">
     <span class=count id=count></span>
@@ -21640,6 +21672,53 @@ __WV_FOOTER__"""
 
 _ADMIN_SUBS_SCRIPT = """<script>
 (function(){
+  // ── Add a person to an existing account ──
+  (function(){
+    var tt=document.getElementById('teamtoggle'), tb=document.getElementById('teambody'),
+        ttx=document.getElementById('teamtoggletxt');
+    tt.onclick=function(){
+      var open=tb.classList.toggle('on');
+      ttx.textContent=open?'Close':'Open';
+    };
+    var tgo=document.getElementById('t-go');
+    tgo.onclick=function(){
+      function v(id){return (document.getElementById(id).value||'').trim();}
+      var m=document.getElementById('msg');
+      function tell(k,t){m.className='msg '+k;m.innerHTML=t;m.style.display='block';
+        m.scrollIntoView({block:'nearest'});}
+      if(!v('t-owner')){tell('bad','Whose account? Enter the paying customer\\'s email.');return;}
+      if(!v('t-name')){tell('bad','Enter the name of the person you are adding.');return;}
+      if(!v('t-email')){tell('bad','Enter their email.');return;}
+      if(v('t-email').toLowerCase()===v('t-owner').toLowerCase()){
+        tell('bad','That is the account holder. Add somebody else.');return;}
+      if(v('t-phone') && !document.getElementById('t-consent').checked){
+        tell('bad','Tick the consent box, or clear the phone number. We cannot text '
+          +'somebody without a record that they agreed.');return;}
+      tgo.disabled=true; tgo.textContent='Adding...';
+      fetch('/api/v1/admin/team/add',{method:'POST',credentials:'include',
+        headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({owner_email:v('t-owner'), name:v('t-name'),
+          email:v('t-email'), phone:v('t-phone'), seats:v('t-seats'),
+          consent:document.getElementById('t-consent').checked})})
+      .then(function(r){return r.json().then(function(d){return {s:r.status,d:d};});})
+      .then(function(x){
+        tgo.disabled=false; tgo.textContent='Add them';
+        if(x.d&&x.d.ok){
+          tell('good', x.d.message||'Added.');
+          ['t-name','t-email','t-phone','t-seats'].forEach(function(id){
+            document.getElementById(id).value='';});
+          document.getElementById('t-consent').checked=false;
+          if(typeof load==='function'){ load(); }
+        } else {
+          tell('bad',(x.d&&(x.d.message||x.d.error))||'That did not work.');
+        }
+      }).catch(function(){
+        tgo.disabled=false; tgo.textContent='Add them';
+        tell('bad','Connection problem. Try again.');
+      });
+    };
+  })();
+
   // ── Add a paying subscriber ──
   var tgl=document.getElementById('addtoggle'), body=document.getElementById('addbody'),
       tgltxt=document.getElementById('addtoggletxt');
@@ -33565,6 +33644,194 @@ def admin_user_set_location(user_id: int):
 # anything is written so a bad address fails loudly instead of quietly
 # creating half a customer.
 # ---------------------------------------------------------------------------
+
+@app.route("/api/v1/admin/team/add", methods=["OPTIONS"])
+def _admin_team_add_preflight():
+    return ("", 204)
+
+
+@app.post("/api/v1/admin/team/add")
+@require_role("admin")
+def admin_team_add():
+    """Put a person on an existing subscriber's account, by hand.
+
+    Dec 3, 2026. Checkout now collects every person it charges for, but
+    everyone who signed up before that is still short: Andrew Flanagin has
+    paid for a second person since October and she has never existed here,
+    so she has never had a single message he paid for. The invite flow does
+    not rescue them, because it waits for the customer to sign in and fill
+    a form, and these customers do not.
+
+    Deliberately ignores the seat cap. The usual reason for reaching for
+    this form is that the seat count itself is wrong, and refusing on that
+    basis would block the exact repair it exists to make.
+    """
+    actor = _get_current_user()
+    data = request.get_json(silent=True) or {}
+    owner_email = (data.get("owner_email") or "").strip().lower()[:200]
+    name = (data.get("name") or "").strip()[:120]
+    email = (data.get("email") or "").strip().lower()[:200]
+    phone = _normalize_phone((data.get("phone") or "").strip())
+    consent = bool(data.get("consent"))
+    try:
+        seats = int(data.get("seats") or 0)
+    except Exception:
+        seats = 0
+
+    if not owner_email or not is_valid_email(owner_email):
+        return jsonify({"ok": False, "message": "Whose account? Enter a valid email."}), 400
+    if not name:
+        return jsonify({"ok": False, "message": "Enter their name."}), 400
+    if not email or not is_valid_email(email):
+        return jsonify({"ok": False, "message": "Enter a valid email for them."}), 400
+    if email == owner_email:
+        return jsonify({"ok": False, "message": "That is the account holder."}), 400
+    if phone and not consent:
+        return jsonify({"ok": False,
+                        "message": "Tick the consent box, or clear the phone."}), 400
+
+    now_ms = int(time.time() * 1000)
+    raw = new_secure_token()
+    try:
+        with db() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """SELECT id, name, subscription_tier, pro_users_paid
+                         FROM users WHERE LOWER(email) = LOWER(%s)""",
+                    (owner_email,))
+                owner = cur.fetchone()
+                if not owner:
+                    return jsonify({"ok": False,
+                                    "message": f"No account found for {owner_email}."}), 404
+                owner_id = owner["id"]
+
+                cur.execute("SELECT id FROM users WHERE LOWER(email) = LOWER(%s)", (email,))
+                row = cur.fetchone()
+                if row:
+                    member_id = row["id"]
+                    cur.execute(
+                        """UPDATE users SET
+                             name = COALESCE(NULLIF(name,''), %s),
+                             phone = COALESCE(NULLIF(phone,''), %s),
+                             subscription_tier = COALESCE(subscription_tier, %s),
+                             is_active = TRUE
+                           WHERE id = %s""",
+                        (name, phone or None,
+                         owner.get("subscription_tier") or "pro_single", member_id))
+                else:
+                    cur.execute(
+                        """INSERT INTO users (email, name, phone, subscription_tier,
+                                              created_at, is_active, password_must_change)
+                           VALUES (%s,%s,%s,%s,%s,TRUE,TRUE) RETURNING id""",
+                        (email, name, phone or None,
+                         owner.get("subscription_tier") or "pro_single", now_ms))
+                    member_id = cur.fetchone()["id"]
+
+                cur.execute(
+                    """INSERT INTO user_roles (user_id, role, granted_at)
+                       VALUES (%s,'subscriber',%s) ON CONFLICT DO NOTHING""",
+                    (member_id, now_ms))
+                cur.execute(
+                    """INSERT INTO pro_multi_memberships
+                         (primary_user_id, member_user_id, status, invited_at,
+                          invited_by_user_id)
+                       VALUES (%s,%s,'active',%s,%s)
+                       ON CONFLICT (primary_user_id, member_user_id)
+                       DO UPDATE SET status = 'active', removed_at = NULL""",
+                    (owner_id, member_id, now_ms, actor["id"]))
+
+                # Without a location of their own they are invisible to the
+                # brief scheduler, which is the whole reason a Meteorologist
+                # has been typing their number in by hand.
+                placed = False
+                cur.execute("SELECT 1 FROM saved_locations WHERE user_id = %s", (member_id,))
+                if not cur.fetchone():
+                    cur.execute(
+                        """SELECT label, address_text, lat, lng, county
+                             FROM saved_locations
+                            WHERE user_id = %s AND is_primary = TRUE LIMIT 1""",
+                        (owner_id,))
+                    loc = cur.fetchone()
+                    if loc:
+                        cur.execute(
+                            """INSERT INTO saved_locations
+                                 (user_id, label, address_text, lat, lng, county,
+                                  is_primary, created_at, updated_at)
+                               VALUES (%s,%s,%s,%s,%s,%s,TRUE,%s,%s)""",
+                            (member_id, loc["label"], loc["address_text"],
+                             loc["lat"], loc["lng"], loc.get("county"), now_ms, now_ms))
+                        placed = True
+
+                cur.execute(
+                    """INSERT INTO subscriber_coverage
+                         (user_id, primary_met_id, daily_brief_time,
+                          daily_brief_timezone, updated_at)
+                       SELECT %s, sc.primary_met_id, sc.daily_brief_time,
+                              sc.daily_brief_timezone, %s
+                         FROM subscriber_coverage sc WHERE sc.user_id = %s
+                       ON CONFLICT (user_id) DO NOTHING""",
+                    (member_id, now_ms, owner_id))
+                cur.execute(
+                    """INSERT INTO brief_preferences
+                         (user_id, morning_enabled, updated_at)
+                       VALUES (%s, TRUE, %s)
+                       ON CONFLICT (user_id) DO UPDATE SET morning_enabled = TRUE""",
+                    (member_id, now_ms))
+
+                if seats > 0:
+                    cur.execute("UPDATE users SET pro_users_paid = %s WHERE id = %s",
+                                (max(1, min(50, seats)), owner_id))
+
+                cur.execute("""SELECT COUNT(*) AS n FROM pro_multi_memberships
+                                WHERE primary_user_id = %s
+                                  AND status IN ('pending','active')""", (owner_id,))
+                on_team = (cur.fetchone() or {}).get("n") or 0
+
+                cur.execute(
+                    """INSERT INTO magic_link_tokens
+                         (token_hash, user_id, created_at, expires_at, ip_requested)
+                       VALUES (%s,%s,%s,%s,'admin-team-add')""",
+                    (hash_token(raw), member_id, now_ts(), now_ts() + 14 * 24 * 3600))
+    except Exception as e:
+        print(f"[admin-team-add] failed {email} -> {owner_email}: {e!r}", flush=True)
+        return jsonify({"ok": False,
+                        "message": "Nothing was saved. Tell Claude what this says: "
+                                   f"{e!r}"[:300]}), 500
+
+    link_sent = False
+    try:
+        link_sent = bool(_send_magic_link_email(
+            email, f"{_auth_link_base()}/?auth=verify&token={raw}&intent=new-account",
+            intent="new-account"))
+    except Exception as e:
+        print(f"[admin-team-add] invite email failed {email}: {e!r}", flush=True)
+
+    paid_for = int(owner.get("pro_users_paid") or 1) if not seats else seats
+    using = on_team + 1
+    note = ""
+    if using > paid_for:
+        note = (f" Heads up: this account is recorded as paying for {paid_for} "
+                f"{'person' if paid_for == 1 else 'people'} but now has {using}. "
+                f"Fix the number above if that is wrong.")
+    try:
+        _audit_log(actor["id"], actor.get("name"), "team.add_by_admin",
+                   target_type="user", target_id=member_id,
+                   details={"owner": owner_email, "member": email})
+    except Exception:
+        pass
+    return jsonify({
+        "ok": True,
+        "message": (f"<b>{_html_escape(name)}</b> is on "
+                    f"{_html_escape(owner.get('name') or owner_email)}'s account."
+                    + (" They have the account's address and will start getting "
+                       "briefs and alerts." if placed else
+                       " They have no address yet \u2014 the account holder has none "
+                       "saved, so set one before they will get anything.")
+                    + (" Sign-in link emailed." if link_sent else
+                       " We could not email their sign-in link.")
+                    + note),
+    })
+
 
 @app.route("/api/v1/admin/subscribers/create", methods=["OPTIONS"])
 def _admin_add_subscriber_preflight():
