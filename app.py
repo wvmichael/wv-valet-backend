@@ -221,7 +221,7 @@ ROSIE_MISSED_BRIEF_ALERTS_ENABLED = (
 
 # Backend build identity (July 2026). Bumped with every shipped app.py so
 # the Command Center's version light can prove what's actually deployed.
-BACKEND_BUILD = "0702-324"
+BACKEND_BUILD = "0702-325"
 
 # Resend key as a module-level name (July 24, 2026). Two email senders,
 # team invites and Crew welcome emails, referenced this bare name but it
@@ -2963,6 +2963,27 @@ CREATE INDEX IF NOT EXISTS idx_pmm_primary
     ON pro_multi_memberships(primary_user_id, status);
 CREATE INDEX IF NOT EXISTS idx_pmm_member
     ON pro_multi_memberships(member_user_id, status);
+
+-- ── What the buyer told us at checkout (Dec 3, 2026) ──
+-- Pro checkout asked "how many people?" and "how many places?" and then
+-- never asked WHO or WHERE. Andrew Flanagin paid for a second person from
+-- October and that person has never existed in this database, so she has
+-- never received a single message he paid for. Same hole for locations:
+-- buy three, the form collects one.
+--
+-- The form now collects every person and every address. They cannot ride
+-- in Stripe metadata (500 characters a value, and five people plus five
+-- addresses is well past that), so the whole payload is parked here and
+-- metadata carries only this row's id. The webhook reads it back after
+-- payment and builds the team.
+CREATE TABLE IF NOT EXISTS pro_signup_drafts (
+    id          TEXT PRIMARY KEY,
+    payload     TEXT NOT NULL,
+    created_at  BIGINT NOT NULL,
+    consumed_at BIGINT
+);
+CREATE INDEX IF NOT EXISTS idx_pro_drafts_created
+    ON pro_signup_drafts(created_at);
 
 -- invite_sent_at (June 2026): seconds-since-epoch when the invite email
 -- was last successfully sent. NULL means the member has never received a
@@ -10642,6 +10663,8 @@ def stripe_webhook_v2():
                     # we fall back to "hobbyist" (cheapest tier — most
                     # forgiving fallback) and log loudly.
                     session_metadata = session.get("metadata") or {}
+                    # Teammates to email once the database work is done.
+                    _invites = []
                     tier_key = (session_metadata.get("wv_tier") or "").strip()
                     if tier_key not in ("pro_single", "pro_multi", "pro_enterprise"):
                         print(
@@ -10739,6 +10762,162 @@ def stripe_webhook_v2():
                             print(f"[stripe-webhook] pro location write failed: {e!r}",
                                   flush=True)
 
+                    # ── The rest of what they bought (Dec 3, 2026) ──
+                    # Everything above handles ONE address and ONE person.
+                    # The draft row holds the others. Without this a buyer
+                    # pays $39 a month for a colleague who does not exist in
+                    # this database and therefore never hears from us.
+                    _draft_id = (session_metadata.get("pro_draft") or "").strip()
+                    if _draft_id:
+                        try:
+                            with conn.cursor() as cur:
+                                cur.execute(
+                                    """SELECT payload FROM pro_signup_drafts
+                                        WHERE id = %s AND consumed_at IS NULL""",
+                                    (_draft_id,))
+                                _drow = cur.fetchone()
+                            _draft = json.loads(_drow["payload"]) if _drow else {}
+                        except Exception as e:
+                            print(f"[stripe-webhook] draft read failed {_draft_id}: {e!r}",
+                                  flush=True)
+                            _draft = {}
+
+                        # The owner's primary pin, copied to each teammate so
+                        # their briefs start on day one instead of waiting for
+                        # them to log in and type an address nobody asked for.
+                        _plat = _plng = None
+                        _pcounty = None
+                        try:
+                            with conn.cursor() as cur:
+                                cur.execute(
+                                    """SELECT lat, lng, county FROM saved_locations
+                                        WHERE user_id = %s AND is_primary = TRUE
+                                        LIMIT 1""", (user_id,))
+                                _prow = cur.fetchone()
+                            if _prow:
+                                _plat, _plng = _prow["lat"], _prow["lng"]
+                                _pcounty = _prow.get("county")
+                        except Exception as e:
+                            print(f"[stripe-webhook] primary pin lookup failed: {e!r}",
+                                  flush=True)
+
+                        _ms2 = int(time.time() * 1000)
+                        for _loc in (_draft.get("locations") or []):
+                            try:
+                                _g2 = _geocode_address(_loc["address"])
+                                if not _g2:
+                                    print(f"[stripe-webhook] GEOCODE FAILED extra loc "
+                                          f"user={user_id}: {_loc['address']!r}", flush=True)
+                                    _send_team_notification(
+                                        subject=f"Pro signup needs an address check: {email}",
+                                        html_body=(f"<p>{_html_escape(email)} paid for an extra "
+                                                   f"address we could not place: "
+                                                   f"<b>{_html_escape(_loc['address'])}</b>. "
+                                                   f"Set it by hand today.</p>"),
+                                        text_body=(f"{email} paid for an extra address we could "
+                                                   f"not place: {_loc['address']}"))
+                                    continue
+                                with conn.cursor() as cur:
+                                    cur.execute(
+                                        """INSERT INTO saved_locations
+                                             (user_id, label, address_text, lat, lng,
+                                              county, is_primary, created_at, updated_at)
+                                           VALUES (%s,%s,%s,%s,%s,%s,FALSE,%s,%s)""",
+                                        (user_id,
+                                         (_loc.get("label") or _loc["address"])[:80],
+                                         _loc["address"], _g2["lat"], _g2["lng"],
+                                         _g2.get("admin2"), _ms2, _ms2))
+                                print(f"[stripe-webhook] user={user_id} extra location "
+                                      f"{_loc['address'][:50]}", flush=True)
+                            except Exception as e:
+                                print(f"[stripe-webhook] extra location failed: {e!r}",
+                                      flush=True)
+
+                        for _person in (_draft.get("people") or []):
+                            try:
+                                with conn.cursor() as cur:
+                                    cur.execute(
+                                        "SELECT id FROM users WHERE LOWER(email)=LOWER(%s)",
+                                        (_person["email"],))
+                                    _mrow = cur.fetchone()
+                                    if _mrow:
+                                        _mid = _mrow["id"]
+                                        cur.execute(
+                                            """UPDATE users SET
+                                                 name = COALESCE(NULLIF(name,''), %s),
+                                                 phone = COALESCE(NULLIF(phone,''), %s),
+                                                 subscription_tier =
+                                                   COALESCE(subscription_tier, 'pro_single'),
+                                                 is_active = TRUE
+                                               WHERE id = %s""",
+                                            (_person["name"], _person["phone"] or None, _mid))
+                                    else:
+                                        cur.execute(
+                                            """INSERT INTO users
+                                                 (email, name, phone, subscription_tier,
+                                                  created_at, is_active, password_must_change)
+                                               VALUES (%s,%s,%s,'pro_single',%s,TRUE,TRUE)
+                                               RETURNING id""",
+                                            (_person["email"], _person["name"],
+                                             _person["phone"] or None, _ms2))
+                                        _mid = cur.fetchone()["id"]
+                                    cur.execute(
+                                        """INSERT INTO user_roles (user_id, role, granted_at)
+                                           VALUES (%s,'subscriber',%s)
+                                           ON CONFLICT DO NOTHING""", (_mid, _ms2))
+                                    cur.execute(
+                                        """INSERT INTO pro_multi_memberships
+                                             (primary_user_id, member_user_id, status,
+                                              invited_at, invited_by_user_id)
+                                           VALUES (%s,%s,'pending',%s,%s)
+                                           ON CONFLICT (primary_user_id, member_user_id)
+                                           DO NOTHING""",
+                                        (user_id, _mid, _ms2, user_id))
+                                    # A teammate with no location gets no brief
+                                    # and no alert. Start them on the address
+                                    # the account was bought to watch.
+                                    cur.execute(
+                                        "SELECT 1 FROM saved_locations WHERE user_id = %s",
+                                        (_mid,))
+                                    if not cur.fetchone() and _plat is not None:
+                                        cur.execute(
+                                            """INSERT INTO saved_locations
+                                                 (user_id, label, address_text, lat, lng,
+                                                  county, is_primary, created_at, updated_at)
+                                               VALUES (%s,%s,%s,%s,%s,%s,TRUE,%s,%s)""",
+                                            (_mid, _addr[:80] if _addr else "Home",
+                                             _addr, _plat, _plng, _pcounty, _ms2, _ms2))
+                                    cur.execute(
+                                        """INSERT INTO subscriber_coverage
+                                             (user_id, primary_met_id, updated_at)
+                                           SELECT %s, sc.primary_met_id, %s
+                                             FROM subscriber_coverage sc
+                                            WHERE sc.user_id = %s
+                                           ON CONFLICT (user_id) DO NOTHING""",
+                                        (_mid, _ms2, user_id))
+                                    _raw2 = new_secure_token()
+                                    cur.execute(
+                                        """INSERT INTO magic_link_tokens
+                                             (token_hash, user_id, created_at,
+                                              expires_at, ip_requested)
+                                           VALUES (%s,%s,%s,%s,'pro-team-signup')""",
+                                        (hash_token(_raw2), _mid, now_ts(),
+                                         now_ts() + 14 * 24 * 3600))
+                                _invites.append((_person["email"], _raw2))
+                                print(f"[stripe-webhook] user={user_id} team member "
+                                      f"{_person['email']} created", flush=True)
+                            except Exception as e:
+                                print(f"[stripe-webhook] team member failed "
+                                      f"{_person.get('email')}: {e!r}", flush=True)
+
+                        try:
+                            with conn.cursor() as cur:
+                                cur.execute(
+                                    """UPDATE pro_signup_drafts SET consumed_at = %s
+                                        WHERE id = %s""", (_ms2, _draft_id))
+                        except Exception as e:
+                            print(f"[stripe-webhook] draft close failed: {e!r}", flush=True)
+
                     # Grant subscriber role
                     newly_granted = _grant_subscriber_role(user_id, conn)
 
@@ -10834,6 +11013,22 @@ def stripe_webhook_v2():
                 magic_link_url = f"{_auth_link_base()}/?auth=verify&token={raw_token}&intent=new-account"
                 _send_magic_link_email(email, magic_link_url, intent="new-account",
                                        subscriber_tier=tier_key)
+
+                # Each teammate the buyer paid for gets their own way in.
+                # Sent out here, after the database work, so a mail failure
+                # never rolls back an account somebody already paid for.
+                for _mem_email, _mem_raw in _invites:
+                    try:
+                        _send_magic_link_email(
+                            _mem_email,
+                            f"{_auth_link_base()}/?auth=verify&token={_mem_raw}"
+                            f"&intent=new-account",
+                            intent="new-account", subscriber_tier=tier_key)
+                        print(f"[stripe-webhook] team invite sent to {_mem_email}",
+                              flush=True)
+                    except Exception as e:
+                        print(f"[stripe-webhook] team invite email failed "
+                              f"{_mem_email}: {e!r}", flush=True)
 
                 print(
                     f"[stripe-webhook] subscription provisioned: "
@@ -17055,8 +17250,70 @@ def pro_checkout():
     if users > 5 or locations > 5:
         return jsonify({"ok": False,
                         "error": "For a crew that size we'll build the number with you. Email hello@weathervalet.ai and we'll come back the same day."}), 400
+
+    # ── Who and where, not just how many (Dec 3, 2026) ──
+    # The form now sends a row per additional person and per additional
+    # address. Refuse the sale rather than take money for a seat we cannot
+    # fill: an unfilled seat is a customer paying for silence.
+    extra_locations = []
+    for row in (data.get("locations_list") or [])[:4]:
+        addr2 = (str(row.get("address") or "")).strip()[:240]
+        if addr2:
+            extra_locations.append(
+                {"address": addr2,
+                 "label": (str(row.get("label") or "")).strip()[:60]})
+    if len(extra_locations) != max(0, locations - 1):
+        return jsonify({"ok": False,
+                        "error": f"Tell us all {locations} addresses, or lower "
+                                 f"the number of places."}), 400
+
+    people = []
+    for row in (data.get("people") or [])[:4]:
+        pname = (str(row.get("name") or "")).strip()[:120]
+        pemail = (str(row.get("email") or "")).strip().lower()[:200]
+        pphone = _normalize_phone((str(row.get("phone") or "")).strip())
+        if not pname or not is_valid_email(pemail):
+            return jsonify({"ok": False,
+                            "error": "Each person needs a name and a valid email."}), 400
+        people.append({"name": pname, "email": pemail, "phone": pphone or ""})
+    if len(people) != max(0, users - 1):
+        return jsonify({"ok": False,
+                        "error": f"Tell us all {users} people, or lower the "
+                                 f"number of people."}), 400
+    if any(p["phone"] for p in people) and not bool(data.get("sms_consent")):
+        return jsonify({"ok": False,
+                        "error": "Confirm you have their permission to text them."}), 400
+    if any(p["email"] == email for p in people):
+        return jsonify({"ok": False,
+                        "error": "One of the people listed is you. The first "
+                                 "person is already your own account."}), 400
+    if len({p["email"] for p in people}) != len(people):
+        return jsonify({"ok": False,
+                        "error": "Two people have the same email address."}), 400
+
     if not stripe:
         return jsonify({"ok": False, "error": "Payments aren't configured yet."}), 503
+
+    # Park the details and send Stripe only the key. Metadata caps a value
+    # at 500 characters, which five people and five addresses blow past.
+    draft_id = ""
+    if extra_locations or people:
+        draft_id = secrets.token_urlsafe(16)
+        try:
+            with db() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """INSERT INTO pro_signup_drafts (id, payload, created_at)
+                           VALUES (%s, %s, %s)""",
+                        (draft_id, json.dumps({"locations": extra_locations,
+                                               "people": people,
+                                               "sms_consent": bool(data.get("sms_consent"))}),
+                         int(time.time() * 1000)))
+        except Exception as e:
+            print(f"[pro] draft save failed: {e!r}", flush=True)
+            return jsonify({"ok": False,
+                            "error": "We could not save those details. Try again."}), 500
+
     try:
         session = stripe.checkout.Session.create(
             mode="subscription",
@@ -17065,7 +17322,7 @@ def pro_checkout():
             metadata={"wv_product": "pro", "pro_users": str(users),
                       "pro_locations": str(locations), "pro_company": company,
                       "pro_phone": phone or "", "pro_name": name,
-                      "pro_address": address},
+                      "pro_address": address, "pro_draft": draft_id},
             subscription_data={"metadata": {"wv_product": "pro",
                                             "pro_users": str(users),
                                             "pro_locations": str(locations)}},
@@ -17177,6 +17434,16 @@ input{width:100%;box-sizing:border-box;padding:12px;border-radius:8px;font-size:
   border:1px solid rgba(126,182,255,.28);background:#0C1424;color:#EAF1FF}
 .pick{display:grid;grid-template-columns:repeat(6,1fr);gap:8px}
 .pick{gap:10px}
+/* The extra people and places. Built once and shown or hidden, never
+   rebuilt, so nothing anyone has typed is thrown away when they change
+   the count. */
+.xtra{border-left:2px solid rgba(126,182,255,.35);padding-left:14px;margin:18px 0 0}
+.xhead{font-size:13px;font-weight:800;letter-spacing:.09em;text-transform:uppercase;
+  color:#7EB6FF;margin:26px 0 6px}
+.consent{display:flex;align-items:flex-start;gap:10px;margin:20px 0 0;
+  text-transform:none;letter-spacing:0;font-size:14.5px;font-weight:500;color:#C4D3EC;
+  line-height:1.5;cursor:pointer}
+.consent input{width:18px;height:18px;flex:none;margin-top:2px}
 .pick button{padding:18px 4px;border-radius:13px;border:1.5px solid rgba(126,182,255,.28);
   background:linear-gradient(168deg,rgba(255,255,255,.07),rgba(255,255,255,.02));
   color:#EAF1FF;font-size:19px;font-weight:800;cursor:pointer;transition:.18s}
@@ -17324,12 +17591,66 @@ __WV_HEADER__
     <label for=p-company>Company (optional)</label><input id=p-company>
     <label for=p-email>Email</label><input id=p-email type=email autocomplete=email>
     <label for=p-phone>Mobile</label><input id=p-phone type=tel placeholder="317-555-0123">
-    <label for=p-address>The address to watch</label><input id=p-address
+    <label for=p-address id=p-address-label>The address to watch</label><input id=p-address
       placeholder="1400 W Main St, Lebanon, IN">
+    <div class=xtra id=loc-1 style="display:none">
+      <label for=p-address1>Address 2</label>
+      <input id=p-address1 placeholder="402 Elm St, Colby, KS">
+      <label for=p-label1>Call it what? (optional)</label>
+      <input id=p-label1 maxlength=60 placeholder="The shop">
+    </div>
+    <div class=xtra id=loc-2 style="display:none">
+      <label for=p-address2>Address 3</label>
+      <input id=p-address2 placeholder="402 Elm St, Colby, KS">
+      <label for=p-label2>Call it what? (optional)</label>
+      <input id=p-label2 maxlength=60 placeholder="The shop">
+    </div>
+    <div class=xtra id=loc-3 style="display:none">
+      <label for=p-address3>Address 4</label>
+      <input id=p-address3 placeholder="402 Elm St, Colby, KS">
+      <label for=p-label3>Call it what? (optional)</label>
+      <input id=p-label3 maxlength=60 placeholder="The shop">
+    </div>
+    <div class=xtra id=loc-4 style="display:none">
+      <label for=p-address4>Address 5</label>
+      <input id=p-address4 placeholder="402 Elm St, Colby, KS">
+      <label for=p-label4>Call it what? (optional)</label>
+      <input id=p-label4 maxlength=60 placeholder="The shop">
+    </div>
+    <div id=people-head style="display:none">
+      <div class=xhead>Who else needs it?</div>
+      <div class=fine style="text-align:left;margin:0 0 4px">Each person gets their own
+      messages at the address above. Without this they get nothing, and you are paying
+      for them.</div>
+    </div>
+    <div class=xtra id=per-1 style="display:none">
+      <label for=p-pname1>Person 2 &mdash; name</label><input id=p-pname1>
+      <label for=p-pemail1>Their email</label><input id=p-pemail1 type=email>
+      <label for=p-pphone1>Their mobile (optional)</label><input id=p-pphone1 type=tel>
+    </div>
+    <div class=xtra id=per-2 style="display:none">
+      <label for=p-pname2>Person 3 &mdash; name</label><input id=p-pname2>
+      <label for=p-pemail2>Their email</label><input id=p-pemail2 type=email>
+      <label for=p-pphone2>Their mobile (optional)</label><input id=p-pphone2 type=tel>
+    </div>
+    <div class=xtra id=per-3 style="display:none">
+      <label for=p-pname3>Person 4 &mdash; name</label><input id=p-pname3>
+      <label for=p-pemail3>Their email</label><input id=p-pemail3 type=email>
+      <label for=p-pphone3>Their mobile (optional)</label><input id=p-pphone3 type=tel>
+    </div>
+    <div class=xtra id=per-4 style="display:none">
+      <label for=p-pname4>Person 5 &mdash; name</label><input id=p-pname4>
+      <label for=p-pemail4>Their email</label><input id=p-pemail4 type=email>
+      <label for=p-pphone4>Their mobile (optional)</label><input id=p-pphone4 type=tel>
+    </div>
+    <label class=consent id=p-consent-wrap style="display:none">
+      <input type=checkbox id=p-consent>
+      <span>I have their permission to send them weather texts at the numbers above.</span>
+    </label>
     <div id=err class=err></div>
     <button class=go id=p-go>Start Pro</button>
-    <div class=fine>Billed monthly through Stripe. Cancel any time. We will email you a link to
-    set your password and tell us your locations.</div>
+    <div class=fine>Billed monthly through Stripe. Cancel any time. Everyone listed gets an
+    email with their own sign-in link, and coverage starts on the addresses above.</div>
   </div>
  </div></div>
 </section>
@@ -17388,6 +17709,28 @@ __WV_HEADER__
     rows+='<div class=tot><span>Your total</span><b>'+money(total)+'/mo</b></div>';
     bill.innerHTML=rows;
     document.getElementById('p-go').textContent='Start Pro \\· '+money(total)+'/month';
+    showExtras();
+  }
+  // Ask who and where, not just how many. Paying for a second person and
+  // never being asked their name is how Andrew's colleague went two months
+  // without a single message he had paid for.
+  function showExtras(){
+    document.getElementById('p-address-label').textContent =
+      (l>1) ? 'Address 1' : 'The address to watch';
+    for(var i=1;i<=4;i++){
+      document.getElementById('loc-'+i).style.display = (i < l) ? 'block' : 'none';
+      document.getElementById('per-'+i).style.display = (i < u) ? 'block' : 'none';
+    }
+    document.getElementById('people-head').style.display = (u>1) ? 'block' : 'none';
+    var anyPhone=false;
+    for(var j=1;j<u;j++){
+      if(document.getElementById('p-pphone'+j).value.trim()){ anyPhone=true; }
+    }
+    document.getElementById('p-consent-wrap').style.display =
+      (u>1 && anyPhone) ? 'flex' : 'none';
+  }
+  for(var k=1;k<=4;k++){
+    document.getElementById('p-pphone'+k).addEventListener('input', showExtras);
   }
   render();
   document.getElementById('p-go').addEventListener('click', function(){
@@ -17403,12 +17746,40 @@ __WV_HEADER__
       err.textContent='Tell us the address to watch. Without it your Meteorologist has nowhere to look.';
       err.style.display='block'; return;
     }
+    var locs=[], people=[], i;
+    for(i=1;i<l;i++){
+      var a2=document.getElementById('p-address'+i).value.trim();
+      if(!a2){
+        err.textContent='You are paying for '+l+' addresses. Tell us all of them, '
+          +'or change the number above.';
+        err.style.display='block'; return;
+      }
+      locs.push({address:a2, label:document.getElementById('p-label'+i).value.trim()});
+    }
+    var phoned=false;
+    for(i=1;i<u;i++){
+      var pn=document.getElementById('p-pname'+i).value.trim();
+      var pe=document.getElementById('p-pemail'+i).value.trim();
+      var pp=document.getElementById('p-pphone'+i).value.trim();
+      if(!pn || pe.indexOf('@')<1){
+        err.textContent='You are paying for '+u+' people. We need a name and email for '
+          +'each one, or change the number above.';
+        err.style.display='block'; return;
+      }
+      if(pp){ phoned=true; }
+      people.push({name:pn, email:pe, phone:pp});
+    }
+    if(phoned && !document.getElementById('p-consent').checked){
+      err.textContent='Tick the box to confirm you have their permission to text them.';
+      err.style.display='block'; return;
+    }
     btn.disabled=true; btn.textContent='One moment...';
     fetch('/api/v1/pro/checkout',{method:'POST',headers:{'Content-Type':'application/json'},
       body:JSON.stringify({name:document.getElementById('p-name').value,
         company:document.getElementById('p-company').value,
         email:email, phone:document.getElementById('p-phone').value,
-        address:address,
+        address:address, locations_list:locs, people:people,
+        sms_consent:document.getElementById('p-consent').checked,
         users:u, locations:l})})
       .then(function(r){return r.json();}).then(function(j){
         if(j && j.ok && j.url){ window.location=j.url; return; }
