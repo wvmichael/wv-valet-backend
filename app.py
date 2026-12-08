@@ -221,7 +221,7 @@ ROSIE_MISSED_BRIEF_ALERTS_ENABLED = (
 
 # Backend build identity (July 2026). Bumped with every shipped app.py so
 # the Command Center's version light can prove what's actually deployed.
-BACKEND_BUILD = "0702-328"
+BACKEND_BUILD = "0702-329"
 
 # Resend key as a module-level name (July 24, 2026). Two email senders,
 # team invites and Crew welcome emails, referenced this bare name but it
@@ -63442,59 +63442,12 @@ def _rosie_proactive_morning_briefing():
                      f"{task_count} tasks today", tier=1, success=sent)
 
 
-def _rosie_proactive_inactivity_nudge():
-    """If a Met hasn't logged in for 7+ days, send a friendly check-in.
-
-    Cooldown: once per Met per 7-day rolling window. Won't repeat-nudge.
-    Only fires once a day (runs at 4 PM ET).
-    """
-    now_et = datetime.now(ZoneInfo("America/New_York"))
-    if not (now_et.hour == 16 and now_et.minute < 6):
-        return  # narrow window
-
-    now_ms = int(time.time() * 1000)
-    seven_days_ago = now_ms - 7 * 24 * 60 * 60 * 1000
-
-    with db() as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                """SELECT u.id, u.name, u.phone, mh.last_seen_at
-                   FROM users u
-                   JOIN user_roles ur ON ur.user_id = u.id AND ur.role = 'met'
-                   LEFT JOIN met_heartbeat mh ON mh.met_user_id = u.id
-                   WHERE u.is_active = TRUE AND u.phone IS NOT NULL
-                     AND (mh.last_seen_at IS NULL OR mh.last_seen_at < %s)""",
-                (seven_days_ago,),
-            )
-            inactive = cur.fetchall()
-
-    for m in inactive:
-        # Cooldown check: don't nudge if we nudged this Met in last 7 days
-        with db() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    """SELECT COUNT(*) AS n FROM rosie_audit_log
-                       WHERE met_user_id = %s
-                         AND action = 'proactive_inactivity_nudge'
-                         AND created_at_ms >= %s""",
-                    (m["id"], seven_days_ago),
-                )
-                if cur.fetchone()["n"] > 0:
-                    continue
-
-        first_name = (m.get("name") or "").split()[0] or "there"
-        msg = (
-            f"Hey {first_name}, haven't seen you log in for a bit. "
-            f"Everything OK? If you need to drop shifts or change your "
-            f"schedule, just text me back.\n- Rosie"
-        )
-        try:
-            sent = send_sms_from(m["phone"], msg, ROSIE_TWILIO_NUMBER)
-        except Exception as e:
-            print(f"[rosie-inactivity] send failed met={m['id']}: {e}", flush=True)
-            sent = False
-        _rosie_audit(m["id"], "sms", "proactive_inactivity_nudge",
-                     "7-day inactivity check-in", tier=1, success=sent)
+# Removed Dec 8, 2026 (Michael): the 7-day inactivity nudge. A Met either
+# does the work they are paid for or they are not on the roster. Rosie does
+# not chase anyone. The old function texted every Met whose met_heartbeat
+# was stale, which also caught admins who never open the Met workspace.
+# Nothing replaces it; the Forecasts queue and the missed-brief email to
+# Michael are how a Met going quiet gets noticed.
 
 
 def _rosie_proactive_severe_weather_heads_up():
@@ -63829,7 +63782,6 @@ def _rosie_proactive_check_tick():
     if os.environ.get("WV_ROSIE_DISABLED") == "1":
         return
     for fn in (_rosie_proactive_morning_briefing,
-               _rosie_proactive_inactivity_nudge,
                _rosie_proactive_severe_weather_heads_up,
                _rosie_discord_severe_weather,
                _rosie_discord_morning_team_status,
