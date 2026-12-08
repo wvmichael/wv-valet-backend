@@ -221,7 +221,7 @@ ROSIE_MISSED_BRIEF_ALERTS_ENABLED = (
 
 # Backend build identity (July 2026). Bumped with every shipped app.py so
 # the Command Center's version light can prove what's actually deployed.
-BACKEND_BUILD = "0702-326"
+BACKEND_BUILD = "0702-327"
 
 # Resend key as a module-level name (July 24, 2026). Two email senders,
 # team invites and Crew welcome emails, referenced this bare name but it
@@ -8536,11 +8536,10 @@ def _revoke_subscriber_role(user_id: int, conn) -> bool:
 
 # Team notification recipients. Hardcoded per Michael's request (June 2026).
 # One-line change to update; could move to an env var later.
+# Dec 8, 2026: Evan Reynolds and Jackie Kresek removed from the team.
 BOONE_NOTIFY_RECIPIENTS = [
     "michael@weathervalet.com",
     "timmy@weathervalet.com",
-    "reynolds.evan.m@gmail.com",
-    "jackie@weathervalet.com",
     "laura@weathervalet.com",
 ]
 
@@ -24037,7 +24036,7 @@ def portal_met_replies():
 # ---------------------------------------------------------------------------
 # Sales portal (Aug 23, 2026)
 #
-# Evan, Jackie and Laura. Built on the endpoints the old portal already uses,
+# For the sales reps on the roster. Built on the endpoints the old portal uses,
 # so a prospect claimed or updated here is the same row.
 #
 # Reps are not a role: they are a row in sales_reps matched by email. That
