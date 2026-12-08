@@ -221,7 +221,7 @@ ROSIE_MISSED_BRIEF_ALERTS_ENABLED = (
 
 # Backend build identity (July 2026). Bumped with every shipped app.py so
 # the Command Center's version light can prove what's actually deployed.
-BACKEND_BUILD = "0702-327"
+BACKEND_BUILD = "0702-328"
 
 # Resend key as a module-level name (July 24, 2026). Two email senders,
 # team invites and Crew welcome emails, referenced this bare name but it
@@ -8537,9 +8537,11 @@ def _revoke_subscriber_role(user_id: int, conn) -> bool:
 # Team notification recipients. Hardcoded per Michael's request (June 2026).
 # One-line change to update; could move to an env var later.
 # Dec 8, 2026: Evan Reynolds and Jackie Kresek removed from the team.
+# Dec 8, 2026: Chris Sramek added.
 BOONE_NOTIFY_RECIPIENTS = [
     "michael@weathervalet.com",
     "timmy@weathervalet.com",
+    "sramek@weathervalet.com",
     "laura@weathervalet.com",
 ]
 
