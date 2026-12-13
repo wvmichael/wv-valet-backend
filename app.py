@@ -221,7 +221,7 @@ ROSIE_MISSED_BRIEF_ALERTS_ENABLED = (
 
 # Backend build identity (July 2026). Bumped with every shipped app.py so
 # the Command Center's version light can prove what's actually deployed.
-BACKEND_BUILD = "0702-329"
+BACKEND_BUILD = "0702-332"
 
 # Resend key as a module-level name (July 24, 2026). Two email senders,
 # team invites and Crew welcome emails, referenced this bare name but it
@@ -2984,6 +2984,44 @@ CREATE TABLE IF NOT EXISTS pro_signup_drafts (
 );
 CREATE INDEX IF NOT EXISTS idx_pro_drafts_created
     ON pro_signup_drafts(created_at);
+
+-- ── Lost Days Reports (Dec 9, 2026) ──
+-- A sales asset: for one prospect's exact address and trade, the days in
+-- the last season their crews could not have worked, from the ERA5
+-- observed-weather archive. The pitch is not "it rained" — it is the
+-- SURPRISE days, where the day before was workable, so the truck got
+-- loaded and the crew got paid and nobody worked.
+--
+-- The computed result is frozen into `payload` at creation rather than
+-- recomputed per view. Three reasons: the link a prospect opens next
+-- month must show the same numbers the rep quoted on the phone, ERA5 is
+-- a fixed historical record so there is nothing to refresh, and
+-- Open-Meteo has rate-limited this app before and took a partner widget
+-- down for weeks. One archive call per report, never per view.
+--
+-- view_count / first_viewed_at answer the only question a rep asks about
+-- a sent link: did they open it?
+CREATE TABLE IF NOT EXISTS lost_day_reports (
+    id              SERIAL PRIMARY KEY,
+    token           TEXT UNIQUE NOT NULL,
+    business_name   TEXT NOT NULL,
+    address         TEXT NOT NULL,
+    lat             DOUBLE PRECISION NOT NULL,
+    lng             DOUBLE PRECISION NOT NULL,
+    trade_key       TEXT NOT NULL,
+    met_name        TEXT,
+    payload         TEXT NOT NULL,
+    created_at      BIGINT NOT NULL,
+    created_by      TEXT,
+    prospect_id     INTEGER REFERENCES sales_prospects(id) ON DELETE SET NULL,
+    view_count      INTEGER NOT NULL DEFAULT 0,
+    first_viewed_at BIGINT,
+    last_viewed_at  BIGINT
+);
+CREATE INDEX IF NOT EXISTS idx_lost_day_token
+    ON lost_day_reports(token);
+CREATE INDEX IF NOT EXISTS idx_lost_day_created
+    ON lost_day_reports(created_at DESC);
 
 -- invite_sent_at (June 2026): seconds-since-epoch when the invite email
 -- was last successfully sent. NULL means the member has never received a
@@ -20660,6 +20698,7 @@ _ADMIN_TABS = [("support", "Support", "/portal/admin"),
                ("subscribers", "Subscribers", "/portal/admin/subscribers"),
                ("find", "Find", "/portal/admin/find"),
                ("employees", "Employees", "/portal/admin/employees"),
+               ("lostdays", "Lost Days", "/portal/admin/lostdays"),
                ("totals", "Totals", "/portal/admin/totals")]
 
 
@@ -24033,6 +24072,886 @@ def portal_met_replies():
                     .replace("__SHELTER__", _met_shelter_bar(user, spa))
                     .replace("__MET_NAV__", _met_nav("day", spa))
                     .replace("__WV_FOOTER__", _MET_REPLIES_SCRIPT + "\n__WV_FOOTER__"))
+
+
+# ---------------------------------------------------------------------------
+# Lost Days Report (Dec 9, 2026)
+#
+# A sales asset built from observed weather at ONE prospect's address.
+# Chris types a business, an address and a trade; this produces a link he
+# can paste into an email. The prospect opens it and sees their own
+# address and their own lost season.
+#
+# The number that sells is not the lost-day count — anyone can tell a
+# contractor it rained. It is the SURPRISE count: lost days whose
+# previous working day was fine, so the crew was already scheduled. Those
+# are the mornings the truck got loaded for nothing, and they are exactly
+# what a Meteorologist telling you the night before would prevent.
+#
+# Thresholds below are deliberately conservative. The first draft used a
+# 0.01" rain trigger and reported 74% of the season lost, which no
+# contractor would believe. A number a buyer laughs at is worse than no
+# document at all, so these understate.
+# ---------------------------------------------------------------------------
+
+# DRAFT THRESHOLDS — reviewed by nobody in the trades yet. Before this
+# goes to a buyer at scale, a Met or a contractor should check each line.
+#   min_temp_f        : below this daily HIGH, the day is lost to cold
+#   max_wind_mph      : above this daily max SUSTAINED wind, the day is lost
+#   rain_in           : at or above this daily total, the day is lost to rain
+#   carryover         : days after a soaking that stay lost (wet surface)
+#   carryover_rain_in : how much rain it takes to cost tomorrow as well
+#   season            : (first_month, last_month) the trade works at all
+LOST_DAY_TRADES = {
+    "paving": {
+        "label": "Paving & sealcoating",
+        "min_temp_f": 50, "max_wind_mph": 25, "rain_in": 0.10,
+        "carryover": 1, "carryover_rain_in": 0.25, "season": (4, 10),
+        "why": "Sealcoat and hot-mix need a dry surface and air above 50°F.",
+    },
+    "striping": {
+        "label": "Line striping & pavement marking",
+        "min_temp_f": 50, "max_wind_mph": 15, "rain_in": 0.10,
+        "carryover": 1, "carryover_rain_in": 0.25, "season": (4, 10),
+        "why": "Paint needs a dry surface, and wind above 15 mph carries overspray.",
+    },
+    "roofing": {
+        "label": "Roofing",
+        "min_temp_f": 40, "max_wind_mph": 25, "rain_in": 0.10,
+        "carryover": 1, "carryover_rain_in": 0.50, "season": (3, 11),
+        "why": "Open decking cannot take rain, and wind makes staging unsafe.",
+    },
+    "concrete": {
+        "label": "Concrete & flatwork",
+        "min_temp_f": 40, "max_wind_mph": 30, "rain_in": 0.15,
+        "carryover": 1, "carryover_rain_in": 0.50, "season": (4, 10),
+        "why": "Fresh pours need air above 40°F and no rain on the surface.",
+    },
+    "landscaping": {
+        "label": "Landscaping & grounds",
+        "min_temp_f": 32, "max_wind_mph": 35, "rain_in": 0.35,
+        "carryover": 0, "carryover_rain_in": 99, "season": (4, 10),
+        "why": "Heavy rain and frozen ground stop planting and mowing.",
+    },
+    "excavation": {
+        "label": "Excavation & site work",
+        "min_temp_f": 20, "max_wind_mph": 40, "rain_in": 0.50,
+        "carryover": 2, "carryover_rain_in": 0.75, "season": (3, 11),
+        "why": "Heavy rain turns a site to mud, and mud lasts days.",
+    },
+    "exterior_painting": {
+        "label": "Exterior painting",
+        "min_temp_f": 50, "max_wind_mph": 15, "rain_in": 0.10,
+        "carryover": 1, "carryover_rain_in": 0.25, "season": (5, 9),
+        "why": "Coatings need a dry surface, air above 50°F and still air.",
+    },
+    "utility_line": {
+        "label": "Utility & line work",
+        "min_temp_f": 15, "max_wind_mph": 35, "rain_in": 0.75,
+        "carryover": 0, "carryover_rain_in": 99, "season": (1, 12),
+        "why": "Bucket work stops in high wind and lightning.",
+    },
+}
+
+_LOST_DAY_CAUSE_LABEL = {
+    "rain": "Rain",
+    "cold": "Too cold",
+    "wind": "Too windy",
+    "wet": "Surface still wet",
+}
+
+_LOST_DAY_MONTH = {"01": "Jan", "02": "Feb", "03": "Mar", "04": "Apr",
+                   "05": "May", "06": "Jun", "07": "Jul", "08": "Aug",
+                   "09": "Sep", "10": "Oct", "11": "Nov", "12": "Dec"}
+
+
+def lost_days_compute(daily: dict, trade_key: str) -> dict:
+    """Pure function over Open-Meteo's daily block: time,
+    precipitation_sum, temperature_2m_max, wind_speed_10m_max.
+
+    wind_speed_10m_max is daily max SUSTAINED wind at 10m. Do not swap in
+    wind_gusts_10m_max: gusts run far higher and these thresholds would
+    then condemn most of the season.
+
+    Never raises on ragged data. A day missing a field counts as workable
+    rather than invented — this document goes to a buyer, so it errs
+    toward understating.
+    """
+    trade = LOST_DAY_TRADES.get(trade_key) or LOST_DAY_TRADES["paving"]
+    times = daily.get("time") or []
+    precip = daily.get("precipitation_sum") or []
+    tmax = daily.get("temperature_2m_max") or []
+    wmax = daily.get("wind_speed_10m_max") or []
+    n = len(times)
+
+    def at(seq, i):
+        return seq[i] if (seq and i < len(seq)) else None
+
+    season_lo, season_hi = trade["season"]
+
+    # Pass 1 — classify. Out-of-season days are neither workable nor
+    # lost: calling a January day "lost" for a paving crew would be a lie.
+    status = []
+    for i in range(n):
+        try:
+            month = int(str(times[i])[5:7])
+        except Exception:
+            month = 0
+        if season_lo <= season_hi:
+            in_season = season_lo <= month <= season_hi
+        else:
+            in_season = month >= season_lo or month <= season_hi
+        if not in_season:
+            status.append("off_season")
+            continue
+        p, t, w = at(precip, i), at(tmax, i), at(wmax, i)
+        # Priority order, so every lost day has exactly one primary cause
+        # and the causes add up to the total.
+        if p is not None and p >= trade["rain_in"]:
+            status.append("rain")
+        elif t is not None and t < trade["min_temp_f"]:
+            status.append("cold")
+        elif w is not None and w > trade["max_wind_mph"]:
+            status.append("wind")
+        else:
+            status.append("work")
+
+    # Pass 2 — wet-surface carryover. Only a real soaking costs tomorrow
+    # too; a tenth of an inch stops today's pour, not the next morning.
+    carry = trade["carryover"]
+    carry_min = trade.get("carryover_rain_in", trade["rain_in"])
+    if carry:
+        for i in range(n):
+            if status[i] != "rain":
+                continue
+            p = at(precip, i)
+            if p is None or p < carry_min:
+                continue
+            for k in range(1, carry + 1):
+                j = i + k
+                if j < n and status[j] == "work":
+                    status[j] = "wet"
+
+    # Pass 3 — surprises: a lost day whose previous in-season day was
+    # workable. The morning the crew was already scheduled.
+    surprises = []
+    for i in range(n):
+        if status[i] in ("work", "off_season"):
+            continue
+        prev, j = None, i - 1
+        while j >= 0:
+            if status[j] != "off_season":
+                prev = status[j]
+                break
+            j -= 1
+        if prev == "work":
+            surprises.append(times[i])
+
+    causes = {}
+    for s in status:
+        if s in _LOST_DAY_CAUSE_LABEL:
+            causes[s] = causes.get(s, 0) + 1
+
+    workable = sum(1 for s in status if s == "work")
+    lost = sum(causes.values())
+    in_season_days = workable + lost
+
+    months = {}
+    for i in range(n):
+        if status[i] == "off_season":
+            continue
+        slot = months.setdefault(str(times[i])[:7], {"lost": 0, "work": 0})
+        if status[i] == "work":
+            slot["work"] += 1
+        else:
+            slot["lost"] += 1
+
+    return {
+        "trade_key": trade_key,
+        "trade_label": trade["label"],
+        "trade_why": trade["why"],
+        "thresholds": {
+            "min_temp_f": trade["min_temp_f"],
+            "max_wind_mph": trade["max_wind_mph"],
+            "rain_in": trade["rain_in"],
+            "carryover": trade["carryover"],
+            "carryover_rain_in": carry_min,
+            "season": list(trade["season"]),
+        },
+        "days_in_record": n,
+        "in_season_days": in_season_days,
+        "workable_days": workable,
+        "lost_days": lost,
+        "lost_pct": round(100.0 * lost / in_season_days, 1) if in_season_days else 0.0,
+        "causes": {k: causes.get(k, 0) for k in ("rain", "cold", "wind", "wet")},
+        "surprise_days": len(surprises),
+        "surprise_dates": surprises[:60],
+        "months": [{"month": k, **v} for k, v in sorted(months.items())],
+        "first_day": times[0] if times else None,
+        "last_day": times[-1] if times else None,
+    }
+
+
+def _lost_days_window(trade_key: str, today=None):
+    """The most recent COMPLETE season for this trade, as ISO dates.
+
+    Reporting on a half-finished season would understate the count and
+    invite the obvious objection ("you only counted through June"). So we
+    always reach back to the last season that actually ended.
+    """
+    import datetime as _dt
+    trade = LOST_DAY_TRADES.get(trade_key) or LOST_DAY_TRADES["paving"]
+    lo, hi = trade["season"]
+    today = today or _dt.date.today()
+
+    def _season(year):
+        start = _dt.date(year, lo, 1)
+        # Last day of the closing month, without calendar maths.
+        end = (_dt.date(year + (1 if hi == 12 else 0),
+                        1 if hi == 12 else hi + 1, 1) - _dt.timedelta(days=1))
+        return start, end
+
+    year = today.year if today.month > hi else today.year - 1
+    start, end = _season(year)
+    # ERA5 lands in the archive about five days late. If the tail of this
+    # season is not in the archive yet, step back a whole year rather
+    # than serve a truncated one: a season cut five days short is a wrong
+    # number, and a rep would have no way to know.
+    if end > today - _dt.timedelta(days=7):
+        start, end = _season(year - 1)
+    return start.isoformat(), end.isoformat()
+
+
+def _lost_days_fetch(lat: float, lng: float, start: str, end: str):
+    """One archive call per report. Deliberately not cached per view:
+    the result is frozen into the row at creation instead."""
+    url = ("https://archive-api.open-meteo.com/v1/archive"
+           f"?latitude={lat}&longitude={lng}"
+           f"&start_date={start}&end_date={end}"
+           "&daily=precipitation_sum,temperature_2m_max,wind_speed_10m_max"
+           "&precipitation_unit=inch&temperature_unit=fahrenheit"
+           "&wind_speed_unit=mph&timezone=auto")
+    data = _fetch_openmeteo_json(url)
+    if not data:
+        return None
+    return data.get("daily") or None
+
+
+_LOST_DAY_CSS = """
+  :root{--wv-blue:#2E4FB8;--warm:#E8804A;--cool:#5BB07A;--ink:#0E1116;
+    --soft:rgba(15,17,22,.64);--faint:rgba(15,17,22,.42);
+    --line:rgba(15,17,22,.10);--bg:#F7F8FA}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--ink);
+    font:16px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif;
+    -webkit-font-smoothing:antialiased}
+  .wrap{max-width:720px;margin:0 auto;padding:0 20px 56px}
+  header{padding:34px 0 8px}
+  .brand{font-size:12px;font-weight:700;letter-spacing:.1em;
+    text-transform:uppercase;color:var(--wv-blue)}
+  h1{font-size:31px;line-height:1.16;letter-spacing:-.02em;margin:14px 0 6px}
+  .addr{font-size:15px;color:var(--soft)}
+  .addr b{color:var(--ink);font-weight:600}
+  .hero{background:#fff;border:1px solid var(--line);border-radius:14px;
+    padding:26px 26px 22px;margin:24px 0 18px;
+    box-shadow:0 1px 3px rgba(15,17,22,.05),0 10px 26px rgba(15,17,22,.045)}
+  .big{display:grid;grid-template-columns:repeat(3,1fr);gap:20px}
+  .stat .v{font-size:46px;font-weight:700;line-height:1;letter-spacing:-.03em}
+  .stat .v.accent{color:var(--warm)}
+  .stat .k{font-size:13px;color:var(--soft);margin-top:7px}
+  .rule{height:1px;background:var(--line);margin:22px 0}
+  .punch{font-size:17px;line-height:1.5}
+  .punch b{color:var(--warm)}
+  h2{font-size:13px;font-weight:700;letter-spacing:.09em;text-transform:uppercase;
+    color:var(--faint);margin:30px 0 12px}
+  .card{background:#fff;border:1px solid var(--line);border-radius:14px;padding:22px}
+  .chart{display:flex;align-items:flex-end;gap:7px;height:168px;margin-top:6px}
+  .mo{flex:1;display:flex;flex-direction:column;align-items:center;height:100%}
+  .stack{flex:1;width:100%;display:flex;flex-direction:column;
+    justify-content:flex-end;border-radius:5px;overflow:hidden;
+    background:rgba(15,17,22,.035)}
+  .seg.lost{background:var(--warm)}
+  .seg.work{background:var(--cool);opacity:.34}
+  .mo-n{font-size:13px;font-weight:700;margin-top:7px}
+  .mo-l{font-size:11px;color:var(--faint)}
+  .legend{display:flex;gap:18px;font-size:12px;color:var(--soft);margin-top:14px}
+  .dot{display:inline-block;width:9px;height:9px;border-radius:2px;
+    margin-right:6px;vertical-align:middle}
+  table{width:100%;border-collapse:collapse;font-size:15px}
+  td{padding:9px 0;border-bottom:1px solid var(--line)}
+  tr:last-child td{border-bottom:0}
+  td.num{width:52px;text-align:right;font-weight:700}
+  td.bar{width:46%;padding-left:16px}
+  td.bar span{display:block;height:7px;border-radius:4px;background:var(--warm);opacity:.75}
+  .cta{background:var(--wv-blue);color:#fff;border-radius:14px;padding:28px;margin-top:30px}
+  .cta h3{margin:0 0 10px;font-size:21px;letter-spacing:-.01em}
+  .cta p{margin:0 0 18px;font-size:15px;opacity:.93}
+  .cta a{display:inline-block;background:#fff;color:var(--wv-blue);font-weight:700;
+    font-size:15px;padding:12px 24px;border-radius:999px;text-decoration:none}
+  .met{display:flex;gap:13px;align-items:center;margin-top:20px;padding-top:18px;
+    border-top:1px solid rgba(255,255,255,.22);font-size:13.5px}
+  .met .av{width:38px;height:38px;border-radius:50%;background:rgba(255,255,255,.2);
+    display:flex;align-items:center;justify-content:center;font-weight:700;flex-shrink:0}
+  .foot{display:block;font-size:12.5px;line-height:1.6;color:var(--faint);margin-top:26px}
+  .foot b{color:var(--soft);font-weight:600}
+  @media(max-width:520px){h1{font-size:25px}.stat .v{font-size:38px}
+    .big{grid-template-columns:1fr 1fr;gap:18px}.chart{height:140px;gap:4px}
+    .mo-l{font-size:10px}}
+"""
+
+
+def _lost_days_render(business, address, met_name, r) -> str:
+    """The page a prospect opens. Standalone: no site chrome, no auth,
+    no JavaScript. It gets forwarded, printed and opened on phones."""
+    esc = _html_escape
+    months = r.get("months") or []
+    peak = max([(m["lost"] + m["work"]) for m in months] or [1]) or 1
+    bars = ""
+    for m in months:
+        lost_h = round(100.0 * m["lost"] / peak, 1)
+        work_h = round(100.0 * m["work"] / peak, 1)
+        label = _LOST_DAY_MONTH.get(str(m["month"])[5:7], "")
+        bars += (f'<div class="mo"><div class="stack">'
+                 f'<div class="seg lost" style="height:{lost_h}%"></div>'
+                 f'<div class="seg work" style="height:{work_h}%"></div>'
+                 f'</div><div class="mo-n">{m["lost"]}</div>'
+                 f'<div class="mo-l">{esc(label)}</div></div>')
+
+    rows = ""
+    for key in ("rain", "cold", "wind", "wet"):
+        n = (r.get("causes") or {}).get(key, 0)
+        if not n:
+            continue
+        pct = round(100.0 * n / r["lost_days"], 0) if r.get("lost_days") else 0
+        rows += (f'<tr><td>{esc(_LOST_DAY_CAUSE_LABEL[key])}</td>'
+                 f'<td class="num">{n}</td>'
+                 f'<td class="bar"><span style="width:{pct}%"></span></td></tr>')
+
+    th = r.get("thresholds") or {}
+    season = th.get("season") or [1, 12]
+    span = ""
+    if months:
+        span = (f'{esc(_LOST_DAY_MONTH.get(str(months[0]["month"])[5:7], ""))} '
+                f'to {esc(_LOST_DAY_MONTH.get(str(months[-1]["month"])[5:7], ""))} '
+                f'{esc(str(months[-1]["month"])[:4])}')
+
+    initials = "".join([p[0] for p in (met_name or "").split()[:2]]).upper() or "WV"
+    area = ""
+    if "," in (address or ""):
+        parts = [p.strip() for p in address.split(",") if p.strip()]
+        if len(parts) >= 2:
+            area = parts[-2]
+
+    met_block = ""
+    if met_name:
+        met_block = (
+            f'<div class="met"><div class="av">{esc(initials)}</div>'
+            f'<div>Your forecasts would be written by <b>{esc(met_name)}</b>'
+            + (f', who already covers {esc(area)} for WeatherValet subscribers.'
+               if area else '.')
+            + '</div></div>')
+
+    return f"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Weather cost {esc(business)} {r.get('lost_days', 0)} working days</title>
+<style>{_LOST_DAY_CSS}</style></head><body>
+<div class="wrap">
+  <header>
+    <div class="brand">WeatherValet &middot; Lost Days Report</div>
+    <h1>Weather cost you {r.get('lost_days', 0)} working days last season.</h1>
+    <div class="addr">Measured at <b>{esc(address)}</b> &middot;
+      {esc(r.get('trade_label', ''))}</div>
+  </header>
+  <div class="hero">
+    <div class="big">
+      <div class="stat"><div class="v">{r.get('lost_days', 0)}</div>
+        <div class="k">days your crews could not have worked, out of
+          {r.get('in_season_days', 0)} in season</div></div>
+      <div class="stat"><div class="v accent">{r.get('surprise_days', 0)}</div>
+        <div class="k">of those followed a day that was perfectly workable</div></div>
+      <div class="stat"><div class="v">{r.get('lost_pct', 0)}%</div>
+        <div class="k">of your season, gone</div></div>
+    </div>
+    <div class="rule"></div>
+    <div class="punch">The {r.get('lost_days', 0)} is weather. The
+      <b>{r.get('surprise_days', 0)}</b> is the part that costs you money.
+      Those are the mornings yesterday looked fine, so the truck got loaded,
+      the crew got paid, and nobody worked.</div>
+  </div>
+  <h2>Where the season went</h2>
+  <div class="card"><div class="chart">{bars}</div>
+    <div class="legend">
+      <span><i class="dot" style="background:var(--warm)"></i>Lost days</span>
+      <span><i class="dot" style="background:var(--cool);opacity:.34"></i>Workable days</span>
+    </div></div>
+  <h2>What stopped the work</h2>
+  <div class="card"><table>{rows}</table></div>
+  <div class="cta">
+    <h3>You cannot change the weather. You can stop being surprised by it.</h3>
+    <p>WeatherValet gives you a real meteorologist who knows your address and
+      your trade, and who tells you the night before whether tomorrow is a work
+      day. Not a percentage, not an app. A person, by text, every evening.</p>
+    <a href="https://weathervalet.ai">See how it works &rarr;</a>
+    {met_block}
+  </div>
+  <div class="foot">
+    <b>How this was measured.</b> Daily observed weather at these exact
+    coordinates, from the ERA5 reanalysis archive, covering {span}. A day
+    counts as lost for {esc(r.get('trade_label', '').lower())} when rain
+    reached {th.get('rain_in')}&Prime;, the high stayed under
+    {th.get('min_temp_f')}&deg;F, or sustained wind passed
+    {th.get('max_wind_mph')} mph, plus {th.get('carryover')} day after a
+    soaking of {th.get('carryover_rain_in')}&Prime; or more, for surface
+    dry-out. Only months {season[0]}&ndash;{season[1]} are counted;
+    out-of-season months are excluded entirely.<br><br>
+    {esc(r.get('trade_why', ''))} If any of those thresholds are wrong for how
+    you actually run a crew, tell us and we will rerun it. We would
+    rather be corrected than impressive.
+  </div>
+</div></body></html>"""
+
+
+def _lost_days_email_draft(business: str, address: str, r: dict,
+                           met_name: str = None, sender: str = None,
+                           contact_name: str = None) -> dict:
+    """A cold email whose payload is in the body, not behind a link.
+
+    Michael's rule, Dec 9 2026: a bare link to an unknown domain reads as
+    spam and nobody clicks it anyway. The parking-lot company this idea
+    came from embedded their image IN the message for the same reason.
+    Numbers survive as plain text, which an image cannot, so the opener
+    carries no link, no image and no attachment, which is also the most
+    deliverable thing you can put in an inbox.
+
+    The hosted report is for AFTER a reply, when the domain is no longer
+    a stranger. It is deliberately not mentioned here.
+    """
+    street = (address or "").split(",")[0].strip() or address
+    lost = r.get("lost_days", 0)
+    surprise = r.get("surprise_days", 0)
+    pct = r.get("lost_pct", 0)
+    causes = r.get("causes") or {}
+    trade_label = (r.get("trade_label") or "").lower()
+
+    # Fraction in words. "About a quarter of your season" is read and
+    # believed; "26.6%" reads like a brochure and invites arithmetic.
+    if pct >= 45:
+        share = "almost half your working season"
+    elif pct >= 37:
+        share = "better than a third of your working season"
+    elif pct >= 29:
+        share = "about a third of your working season"
+    elif pct >= 22:
+        share = "about a quarter of your working season"
+    elif pct >= 16:
+        share = "about a fifth of your working season"
+    elif pct >= 11:
+        share = "about an eighth of your working season"
+    else:
+        # Never a bare percentage. Michael's standing rule is that we do
+        # not put percentages in front of customers.
+        share = f"{lost} of your {r.get('in_season_days', 0)} working days"
+
+    verb = {
+        "paving": "to seal or lay",
+        "striping": "to paint",
+        "roofing": "to be on a roof",
+        "concrete": "to pour",
+        "landscaping": "to be in the dirt",
+        "excavation": "to move dirt",
+        "exterior_painting": "to paint",
+        "utility_line": "to be in a bucket",
+    }.get(r.get("trade_key"), "to work")
+
+    bits = []
+    if causes.get("rain"):
+        bits.append("wet")
+    if causes.get("cold"):
+        bits.append("cold")
+    if causes.get("wind"):
+        bits.append("windy")
+    conditions = (" or ".join([", ".join(bits[:-1]), bits[-1]])
+                  if len(bits) > 2 else " or ".join(bits)) or "unworkable"
+
+    subject = f"{lost} days at {street}"
+
+    sign = sender or "WeatherValet"
+    met_line = ""
+    if met_name:
+        met_line = (f"\n\n{met_name} already covers that area for us, so it "
+                    f"would be him writing yours.")
+
+    # Addressed to a person when we know one. A cold email with no
+    # greeting reads like a mailshot no matter how good the numbers are.
+    greet = f"{contact_name.strip()},\n\n" if (contact_name or "").strip() else ""
+
+    body = (
+        f"{greet}"
+        f"I pulled the weather history for {street}.\n\n"
+        f"Last season {lost} days there were too {conditions} "
+        f"{verb}. That is {share}. The {lost} is just weather. The number "
+        f"that costs money is {surprise}: that is how many came the day "
+        f"after conditions were fine, when a crew is already scheduled "
+        f"and the truck is already loaded.\n\n"
+        f"That is the part a forecast fixes. We are a meteorologist "
+        f"service. A real forecaster looks at your address every "
+        f"evening and texts you whether tomorrow is a work day. Not an "
+        f"app, not a percentage. A person who knows what "
+        f"{trade_label} needs.{met_line}\n\n"
+        f"Worth a short conversation?\n\n"
+        f"{sign}"
+    )
+    return {"subject": subject, "body": body}
+
+@app.get("/proof/<token>")
+def lost_days_public(token):
+    """The link a rep pastes into an email. No login, no tracking pixel,
+    no JavaScript — just the page. The view counter is the only thing
+    recorded, because the one question a rep asks is 'did they open it?'"""
+    try:
+        with db() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """SELECT business_name, address, met_name, payload
+                         FROM lost_day_reports WHERE token = %s""",
+                    (token,))
+                row = cur.fetchone()
+                if not row:
+                    return ("<h1>Report not found</h1><p>This link may have "
+                            "expired. Ask us for a fresh one.</p>"), 404
+                now_ms = int(time.time() * 1000)
+                cur.execute(
+                    """UPDATE lost_day_reports
+                          SET view_count = view_count + 1,
+                              last_viewed_at = %s,
+                              first_viewed_at = COALESCE(first_viewed_at, %s)
+                        WHERE token = %s""",
+                    (now_ms, now_ms, token))
+    except Exception as e:
+        print(f"[lost-days] serve failed for {token!r}: {e!r}", flush=True)
+        return "<h1>Something went wrong</h1>", 500
+    try:
+        r = json.loads(row["payload"])
+    except Exception:
+        return "<h1>Something went wrong</h1>", 500
+    return _lost_days_render(row["business_name"], row["address"],
+                             row.get("met_name"), r)
+
+
+@app.post("/api/v1/admin/lostdays/create")
+@require_role("admin")
+def admin_lost_days_create():
+    """Geocode an address, pull its last complete season, freeze the
+    result and hand back a link."""
+    user = _get_current_user()
+    data = request.get_json(silent=True) or {}
+    business = (data.get("business") or "").strip()
+    address = (data.get("address") or "").strip()
+    trade = (data.get("trade") or "").strip()
+    met_name = (data.get("met_name") or "").strip() or None
+    contact_name = (data.get("contact_name") or "").strip() or None
+    if not business or not address:
+        return jsonify({"ok": False, "error": "Business name and address are both needed."}), 400
+    if trade not in LOST_DAY_TRADES:
+        return jsonify({"ok": False, "error": "Pick a trade from the list."}), 400
+
+    geo = _geocode_address(address)
+    if not geo:
+        return jsonify({"ok": False, "error":
+                        "Could not find that address. Try adding the city and state."}), 400
+
+    start, end = _lost_days_window(trade)
+    daily = _lost_days_fetch(geo["lat"], geo["lng"], start, end)
+    if not daily or not (daily.get("time")):
+        return jsonify({"ok": False, "error":
+                        "The weather archive did not answer. Try again in a minute."}), 502
+
+    r = lost_days_compute(daily, trade)
+    if r["in_season_days"] < 30:
+        return jsonify({"ok": False, "error":
+                        "The archive returned too little data to be worth sending."}), 502
+
+    token = new_secure_token()[:22]
+    now_ms = int(time.time() * 1000)
+    try:
+        with db() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """INSERT INTO lost_day_reports
+                         (token, business_name, address, lat, lng, trade_key,
+                          met_name, payload, created_at, created_by)
+                       VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                       RETURNING id""",
+                    (token, business, address, geo["lat"], geo["lng"], trade,
+                     met_name, json.dumps(r), now_ms, (user or {}).get("email")))
+                new_id = cur.fetchone()["id"]
+    except Exception as e:
+        print(f"[lost-days] insert failed: {e!r}", flush=True)
+        return jsonify({"ok": False, "error": "Could not save that report."}), 500
+
+    base = _auth_link_base()
+    sender = ((user or {}).get("name") or "").strip()
+    draft = _lost_days_email_draft(
+        business, address, r, met_name,
+        (sender + "\nWeatherValet") if sender else "WeatherValet",
+        contact_name)
+    print(f"[lost-days] created #{new_id} for {business!r} "
+          f"({r['lost_days']} lost, {r['surprise_days']} surprises) "
+          f"by {(user or {}).get('email')}", flush=True)
+    return jsonify({"ok": True, "id": new_id, "token": token,
+                    "url": f"{base}/proof/{token}",
+                    "email_subject": draft["subject"],
+                    "email_body": draft["body"],
+                    "lost_days": r["lost_days"],
+                    "surprise_days": r["surprise_days"],
+                    "lost_pct": r["lost_pct"],
+                    "in_season_days": r["in_season_days"],
+                    "season": f"{start} to {end}"})
+
+
+@app.get("/api/v1/admin/lostdays")
+@require_role("admin")
+def admin_lost_days_list():
+    """Recent reports and whether anyone opened them."""
+    try:
+        with db() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """SELECT id, token, business_name, address, trade_key,
+                              created_at, created_by, view_count,
+                              first_viewed_at, payload
+                         FROM lost_day_reports
+                        ORDER BY created_at DESC LIMIT 60""")
+                rows = cur.fetchall() or []
+    except Exception as e:
+        print(f"[lost-days] list failed: {e!r}", flush=True)
+        return jsonify({"ok": False, "error": "Could not load those."}), 500
+    base = _auth_link_base()
+    out = []
+    for r in rows:
+        try:
+            p = json.loads(r["payload"])
+        except Exception:
+            p = {}
+        out.append({
+            "id": r["id"], "business": r["business_name"],
+            "address": r["address"],
+            "trade": (LOST_DAY_TRADES.get(r["trade_key"]) or {}).get("label", r["trade_key"]),
+            "url": f"{base}/proof/{r['token']}",
+            "created_at": r["created_at"], "created_by": r.get("created_by"),
+            "views": r.get("view_count") or 0,
+            "first_viewed_at": r.get("first_viewed_at"),
+            "lost_days": p.get("lost_days"), "surprise_days": p.get("surprise_days"),
+        })
+    return jsonify({"ok": True, "reports": out,
+                    "trades": [{"key": k, "label": v["label"]}
+                               for k, v in LOST_DAY_TRADES.items()]})
+
+_LOST_DAY_ADMIN_PAGE = """<!doctype html><html lang=en><head><meta charset=utf-8>
+<meta name=viewport content="width=device-width,initial-scale=1">
+<title>Lost Days - Command Center</title><meta name=robots content="noindex">
+<style>
+__WV_TOKENS__
+:root{--accent:#1E6BFF}
+__MET_CHROME__
+.wrapx{max-width:1120px;margin:0 auto;padding:30px 22px 80px}
+h1{font-size:clamp(24px,3.6vw,32px);font-weight:900;letter-spacing:-.03em;color:#fff;margin:0 0 4px}
+.sub{color:#B8C7DE;font-size:15.5px;margin:0 0 20px;line-height:1.6;max-width:640px}
+.panel{border:1.5px solid rgba(30,107,255,.4);border-radius:15px;padding:20px;margin-bottom:22px;
+  background:linear-gradient(168deg,#18213A 0%,#0E1526 100%)}
+.panel h2{font-size:17px;color:#fff;margin:0 0 14px;font-weight:800}
+.frow{display:flex;gap:14px;flex-wrap:wrap;margin-bottom:14px}
+.frow>div{flex:1;min-width:200px}
+.frow>div.wide{flex:2;min-width:300px}
+label{display:block;font-size:12px;color:#8FA6C4;margin-bottom:5px}
+input,select{width:100%;background:rgba(0,0,0,.3);color:#E8EEF7;
+  border:1px solid rgba(30,107,255,.35);border-radius:9px;padding:10px 12px;
+  font-size:14.5px;font-family:inherit}
+input:focus,select:focus{outline:0;border-color:rgba(30,107,255,.75)}
+.go{background:#1E6BFF;color:#fff;border:0;border-radius:9px;padding:11px 22px;
+  font-size:14.5px;font-weight:800;cursor:pointer;font-family:inherit}
+.go:disabled{opacity:.55;cursor:default}
+.say{margin-top:13px;font-size:14px;min-height:19px;color:#B8C7DE}
+.say.bad{color:#FF9A91}
+.say.good{color:#8FE0AE}
+.out{margin-top:15px}
+.box{background:rgba(0,0,0,.3);border:1px solid rgba(30,107,255,.35);
+  border-radius:11px;padding:17px}
+.nums{font-size:14.5px;margin-bottom:11px;color:#E8EEF7;line-height:1.6}
+.nums b{color:#E8804A;font-size:20px}
+.box input{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px}
+.box label{margin-bottom:5px}
+textarea{width:100%;background:rgba(0,0,0,.3);color:#E8EEF7;
+  border:1px solid rgba(30,107,255,.35);border-radius:9px;padding:11px 13px;
+  font-size:14px;font-family:inherit;line-height:1.6;resize:vertical}
+.later{margin-top:15px;border-top:1px solid rgba(30,107,255,.22);padding-top:13px}
+.later summary{cursor:pointer;color:#8FA6C4;font-size:13px}
+.later p{color:#7D93B2;font-size:12.5px;margin:9px 0 10px;line-height:1.55}
+.acts{display:flex;gap:9px;margin-top:10px}
+.acts button,.acts a{background:rgba(255,255,255,.08);border:1px solid rgba(30,107,255,.4);
+  color:#C3D2E6;border-radius:8px;padding:8px 14px;font-size:13.5px;cursor:pointer;
+  text-decoration:none;font-family:inherit}
+h2.sec{font-size:12.5px;letter-spacing:.09em;text-transform:uppercase;color:#7D93B2;
+  margin:30px 0 12px;font-weight:700}
+table{width:100%;border-collapse:collapse;font-size:13.5px}
+th{text-align:left;font-weight:700;color:#7D93B2;font-size:11.5px;text-transform:uppercase;
+  letter-spacing:.05em;padding:0 10px 9px 0}
+td{padding:10px 10px 10px 0;border-top:1px solid rgba(30,107,255,.18);color:#C3D2E6;
+  vertical-align:top}
+td a{color:#7EB6FF}
+.dim{opacity:.52}
+.seen{color:#8FE0AE;font-weight:700}
+.unseen{color:#7D93B2}
+.note{border:1px solid rgba(30,107,255,.3);border-radius:12px;padding:15px 17px;
+  margin-top:26px;color:#B8C7DE;font-size:13.5px;line-height:1.65}
+.note b{color:#fff}
+</style></head><body>
+__WV_HEADER__
+__ADMIN_NAV__
+<div class=wrapx>
+  <h1>Lost Days</h1>
+  <p class=sub>Type a prospect's business, address and trade. You get back an
+  email with their own numbers already in it: the days their crews could
+  not have worked last season, and how many of those came out of nowhere. No link
+  and no attachment, because a cold email carrying either one lands in spam and
+  nobody clicks it anyway. The report page is there for after they reply.</p>
+
+  <div class=panel>
+    <h2>Build a report</h2>
+    <div class=frow>
+      <div><label for=ld-biz>Business name</label>
+        <input type=text id=ld-biz placeholder="Appel Striping &amp; Paving"></div>
+      <div><label for=ld-trade>Trade</label><select id=ld-trade>__TRADE_OPTIONS__</select></div>
+    </div>
+    <div class=frow>
+      <div class=wide><label for=ld-addr>Address</label>
+        <input type=text id=ld-addr placeholder="1205 W Main St, Lebanon, IN 46052"></div>
+      <div><label for=ld-contact>Who it goes to (optional)</label>
+        <input type=text id=ld-contact placeholder="Mike"></div>
+    </div>
+    <div class=frow>
+      <div><label for=ld-met>Meteorologist (optional)</label>
+        <input type=text id=ld-met placeholder="Timmy Fahrbach"></div>
+      <div></div>
+    </div>
+    <button class=go id=ld-go>Build the report</button>
+    <div id=ld-say class=say></div>
+    <div id=ld-out class=out></div>
+  </div>
+
+  <h2 class=sec>Reports you have sent</h2>
+  <div id=ld-list>Loading&hellip;</div>
+
+  <div class=note><b>The thresholds are a draft.</b> These numbers assume a paving
+  crew stops below 50&deg;F, that striping dies above 15 mph of wind, and that a
+  quarter inch of rain costs the next morning too. Those are reasonable, not
+  verified by anybody in the trades. The email just states the count; the report
+  page shows every threshold it used, so a contractor can argue with the working.
+  If one of them tells you a number is wrong, that is a conversation worth having, and
+  worth passing back to us.</div>
+</div>
+__WV_FOOTER__"""
+
+_LOST_DAY_ADMIN_SCRIPT = """<script>
+(function(){
+  var $=function(id){return document.getElementById(id)};
+  function esc(s){var d=document.createElement('div');d.textContent=s==null?'':s;
+    return d.innerHTML}
+  function say(k,m){var n=$('ld-say');n.className='say '+(k||'');n.textContent=m||''}
+  function when(ms){if(!ms)return '';try{return new Date(Number(ms))
+    .toLocaleDateString(undefined,{month:'short',day:'numeric'})}catch(e){return ''}}
+
+  function load(){
+    fetch('/api/v1/admin/lostdays',{credentials:'include'})
+     .then(function(r){return r.json()})
+     .then(function(j){
+       if(!j||!j.ok){$('ld-list').textContent='Could not load those.';return}
+       var rs=j.reports||[];
+       if(!rs.length){$('ld-list').textContent='None yet.';return}
+       var h='<table><tr><th>Business</th><th>Trade</th><th>Lost</th>'
+            +'<th>Surprises</th><th>Sent</th><th>Opened</th><th></th></tr>';
+       rs.forEach(function(r){
+         h+='<tr><td>'+esc(r.business)+'<br><span class=dim>'+esc(r.address)+'</span></td>'
+           +'<td>'+esc(r.trade)+'</td>'
+           +'<td>'+(r.lost_days==null?'\\u2014':r.lost_days)+'</td>'
+           +'<td>'+(r.surprise_days==null?'\\u2014':r.surprise_days)+'</td>'
+           +'<td>'+esc(when(r.created_at))+'</td>'
+           +'<td class="'+(r.views?'seen':'unseen')+'">'
+           +(r.views?(r.views+'\\u00d7 '+esc(when(r.first_viewed_at))):'not yet')+'</td>'
+           +'<td><a href="'+esc(r.url)+'" target="_blank" rel="noopener">open</a></td></tr>'});
+       $('ld-list').innerHTML=h+'</table>';
+     }).catch(function(){$('ld-list').textContent='Could not load those.'});
+  }
+
+  $('ld-go').addEventListener('click',function(){
+    var btn=this;
+    var body={business:$('ld-biz').value.trim(),address:$('ld-addr').value.trim(),
+              trade:$('ld-trade').value,met_name:$('ld-met').value.trim(),
+              contact_name:$('ld-contact').value.trim()};
+    if(!body.business||!body.address){
+      say('bad','Business name and address are both needed.');return}
+    btn.disabled=true;btn.textContent='Pulling the weather\\u2026';
+    say('','This takes a few seconds \\u2014 it is reading a full season of observations.');
+    $('ld-out').innerHTML='';
+    fetch('/api/v1/admin/lostdays/create',{method:'POST',credentials:'include',
+      headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})
+     .then(function(r){return r.json()})
+     .then(function(j){
+       btn.disabled=false;btn.textContent='Build the report';
+       if(!j||!j.ok){say('bad',(j&&j.error)||'That did not work.');return}
+       say('good','Built. '+j.lost_days+' lost days, '+j.surprise_days+' of them surprises.');
+       $('ld-out').innerHTML='<div class=box><div class=nums><b>'+j.surprise_days
+         +'</b> surprise days, out of '+j.lost_days+' lost, across '+j.in_season_days
+         +' days in season. Window read: '+esc(j.season)+'.</div>'
+         +'<label for=ld-subj>Subject</label>'
+         +'<input id=ld-subj readonly value="'+esc(j.email_subject)+'">'
+         +'<label for=ld-body style="margin-top:11px">Email. No link, '
+         +'no image, no attachment. The numbers do the work.</label>'
+         +'<textarea id=ld-body readonly rows=17>'+esc(j.email_body)+'</textarea>'
+         +'<div class=acts><button id=ld-copy>Copy the email</button></div>'
+         +'<details class=later><summary>The report page, for after they reply</summary>'
+         +'<p>Do not put this in a cold email. Send it once they have written '
+         +'back, or pull it up on a call.</p>'
+         +'<input id=ld-url readonly value="'+esc(j.url)+'">'
+         +'<div class=acts><button id=ld-copyurl>Copy link</button>'
+         +'<a href="'+esc(j.url)+'" target="_blank" rel="noopener">Open it</a></div>'
+         +'</details></div>';
+       function wire(btnId,fieldId,done){var b=$(btnId);if(!b)return;
+         b.addEventListener('click',function(){var f=$(fieldId);f.select();
+           f.setSelectionRange(0,99999);
+           try{document.execCommand('copy');b.textContent=done}catch(e){}})}
+       wire('ld-copy','ld-body','Copied');
+       wire('ld-copyurl','ld-url','Copied');
+       load();
+     }).catch(function(){
+       btn.disabled=false;btn.textContent='Build the report';
+       say('bad','That did not work.')});
+  });
+
+  load();
+})();
+</script>"""
+
+
+@app.get("/portal/admin/lostdays")
+def portal_admin_lost_days():
+    user = _get_current_user()
+    if not user or "admin" not in (user.get("roles") or []):
+        return redirect("/signin", code=302)
+    # The trade menu is rendered server-side, not fetched. If the list
+    # call fails the table says so, but the form still works — an empty
+    # dropdown would leave Chris unable to build anything at all.
+    opts = "".join(
+        '<option value="%s">%s</option>' % (_html_escape(k), _html_escape(v["label"]))
+        for k, v in LOST_DAY_TRADES.items())
+    return wv_shell(_LOST_DAY_ADMIN_PAGE
+                    .replace("__TRADE_OPTIONS__", opts)
+                    .replace("__MET_CHROME__", _MET_CHROME_CSS)
+                    .replace("__ADMIN_NAV__", _admin_nav("lostdays"))
+                    .replace("__WV_FOOTER__",
+                             _LOST_DAY_ADMIN_SCRIPT + "\n__WV_FOOTER__"))
 
 
 # ---------------------------------------------------------------------------
