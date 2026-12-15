@@ -221,7 +221,7 @@ ROSIE_MISSED_BRIEF_ALERTS_ENABLED = (
 
 # Backend build identity (July 2026). Bumped with every shipped app.py so
 # the Command Center's version light can prove what's actually deployed.
-BACKEND_BUILD = "0702-335"
+BACKEND_BUILD = "0702-336"
 
 # Resend key as a module-level name (July 24, 2026). Two email senders,
 # team invites and Crew welcome emails, referenced this bare name but it
@@ -49180,6 +49180,22 @@ def _ww_ice_phrase(inches):
     return "a light glaze of ice"
 
 
+_WW_LOG_STATE = {"sig": None, "at": 0}
+
+
+def _ww_log(sig: str, force: bool = False) -> None:
+    """The scheduler ticks every 60 seconds, so an unthrottled line here
+    is 720 a day and buries everything worth reading. Speak when the
+    picture changes, whenever something was actually sent, and otherwise
+    once every 30 minutes so silence still proves the pass is alive."""
+    now = int(time.time() * 1000)
+    if (force or sig != _WW_LOG_STATE["sig"]
+            or now - _WW_LOG_STATE["at"] > 30 * 60 * 1000):
+        print(f"[winter-watch] {sig}", flush=True)
+        _WW_LOG_STATE["sig"] = sig
+        _WW_LOG_STATE["at"] = now
+
+
 def _winter_watch_pass() -> int:
     """Automated snow and ice heads-up for All-Season subscribers, from
     NWS gridpoint data. Speaks on meaningful change, not on a schedule
@@ -49202,7 +49218,11 @@ def _winter_watch_pass() -> int:
         tz_local = ZoneInfo("America/Indiana/Indianapolis")
     except Exception:
         tz_local = timezone.utc
-    if datetime.fromtimestamp(now_ms / 1000, tz=tz_local).hour not in range(8, 21):
+    hour = datetime.fromtimestamp(now_ms / 1000, tz=tz_local).hour
+    if hour not in range(8, 21):
+        # Nobody wants a 3 AM text about Thursday's snow. Logged, because
+        # an unexplained silence is what cost us the Dec 14 storm.
+        _ww_log(f"asleep, {hour:02d}:00 Indiana time, runs 08:00-20:00")
         return 0
     try:
         with db() as conn:
@@ -49230,9 +49250,9 @@ def _winter_watch_pass() -> int:
     # the first of the season, and there was no way to tell from the logs
     # whether the pass had skipped the row, failed the grid fetch, or
     # never run. Every outcome is now accounted for.
-    print(f"[winter-watch] pass start, {len(rows)} eligible row(s)", flush=True)
     skipped = {"no_grid": 0, "no_totals": 0, "below_threshold": 0,
                "no_change": 0, "held_24h": 0, "error": 0}
+    watching = []
 
     sent = 0
     for r in rows:
@@ -49265,8 +49285,7 @@ def _winter_watch_pass() -> int:
                     best_day, best = day, v
             snow, ice = round(best.get("snow", 0), 2), round(best.get("ice", 0), 2)
             if snow or ice:
-                print(f"[winter-watch] id={r['id']} best={best_day} "
-                      f"snow={snow} ice={ice}", flush=True)
+                watching.append(f"{r['id']}:{snow}\"/{ice}\"")
             lead = ((datetime.strptime(best_day, "%Y-%m-%d").date() - today).days
                     if best_day else 99)
 
@@ -49371,8 +49390,11 @@ def _winter_watch_pass() -> int:
         except Exception as e:
             skipped["error"] += 1
             print(f"[winter-watch] id={r.get('id')} failed: {e!r}", flush=True)
-    print(f"[winter-watch] pass done: sent={sent} "
-          + " ".join(f"{k}={v}" for k, v in skipped.items() if v), flush=True)
+    bits = [f"rows={len(rows)}", f"sent={sent}"]
+    bits += [f"{k}={v}" for k, v in skipped.items() if v]
+    if watching:
+        bits.append("snow/ice " + " ".join(watching[:8]))
+    _ww_log(" ".join(bits), force=bool(sent or skipped["error"]))
     return sent
 
 
