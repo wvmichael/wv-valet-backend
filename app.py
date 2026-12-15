@@ -221,7 +221,7 @@ ROSIE_MISSED_BRIEF_ALERTS_ENABLED = (
 
 # Backend build identity (July 2026). Bumped with every shipped app.py so
 # the Command Center's version light can prove what's actually deployed.
-BACKEND_BUILD = "0702-336"
+BACKEND_BUILD = "0702-343"
 
 # Resend key as a module-level name (July 24, 2026). Two email senders,
 # team invites and Crew welcome emails, referenced this bare name but it
@@ -1004,6 +1004,28 @@ CREATE TABLE IF NOT EXISTS sentry_relay_log (
     allclear_at      BIGINT,
     PRIMARY KEY (nws_alert_id, sentry_id)
 );
+
+-- Dec 15, 2026. The lifecycle columns.
+--
+-- vtec_key is the Weather Service's own event tracking number, which
+-- stays constant while a warning is updated. The CAP message id changes
+-- on every redraw, so deduplicating on that alone would re-text somebody
+-- each time a forecaster trimmed the polygon.
+--
+-- damage_tier is how an escalation gets through. A tornado emergency is
+-- still event "Tornado Warning"; what changes is the damage threat. Key
+-- the duplicate check on tracking number AND tier, and routine redraws
+-- stay silent while a jump to catastrophic breaks through.
+--
+-- exit_seen_at is the debounce anchor: the first tick on which this
+-- address was no longer covered. The ended text waits a few minutes
+-- after that, so a storm that wobbles cannot flip somebody between
+-- warned and ended twice in ten minutes.
+ALTER TABLE sentry_relay_log ADD COLUMN IF NOT EXISTS vtec_key TEXT;
+ALTER TABLE sentry_relay_log ADD COLUMN IF NOT EXISTS damage_tier TEXT;
+ALTER TABLE sentry_relay_log ADD COLUMN IF NOT EXISTS exit_seen_at BIGINT;
+CREATE INDEX IF NOT EXISTS idx_relay_open
+    ON sentry_relay_log(allclear_at, vtec_key);
 -- ── GameDay Weather passes (Aug 16, 2026) ──
 -- Season presale for the Bloomington/IU football GameDay channel.
 -- $12 one-time for the season (8 home Saturdays). Not affiliated with
@@ -3020,6 +3042,27 @@ CREATE TABLE IF NOT EXISTS lost_day_reports (
 );
 CREATE INDEX IF NOT EXISTS idx_lost_day_token
     ON lost_day_reports(token);
+
+-- Dec 15, 2026. Zone-based alerts (winter, wind, fog, heat, cold, air
+-- quality) carry no polygon: they name NWS Public Forecast Zones. The
+-- relay used to throw those away, which meant the entire All-Season pack
+-- never delivered a single text.
+--
+-- Matching on county would over-alert, because the feed lists every
+-- county a zone touches and a zone can split a county. So each address
+-- resolves once to its own forecast zone (INZ046) and its county UGC
+-- (INC011), and we match the zone first. Resolved lazily on first need
+-- and then cached forever, because an address does not move.
+ALTER TABLE sentry_subscribers ADD COLUMN IF NOT EXISTS nws_zone TEXT;
+ALTER TABLE sentry_subscribers ADD COLUMN IF NOT EXISTS nws_county_ugc TEXT;
+ALTER TABLE sentry_subscribers ADD COLUMN IF NOT EXISTS zone_checked_at BIGINT;
+
+-- Dec 15, 2026. Twilio blocks messages to a number that replied STOP, so
+-- the person does stop hearing from us. Nothing recorded it here, which
+-- meant a paying subscriber could be silently unreachable while still
+-- being billed, every send burned a failed API call, and there was no
+-- way to see how many people had left. Cleared when they text START.
+ALTER TABLE sentry_subscribers ADD COLUMN IF NOT EXISTS sms_opted_out_at BIGINT;
 CREATE INDEX IF NOT EXISTS idx_lost_day_created
     ON lost_day_reports(created_at DESC);
 
@@ -15782,11 +15825,11 @@ _STORMLINE_HERO = """<div class=hero>
       <div style="font-size:12px;color:#8FA6C6">Tornado warning &middot; spoken twice</div></div></div>
     <div class="bub warn"><span class=hd>Tornado Warning</span>
       A Tornado Warning includes your address (Mom's house) until 2:45 AM. Take shelter now:
-      interior room, lowest floor, away from windows. We'll text you when it expires.</div>
+      interior room, lowest floor, away from windows. We'll text you when it ends.</div>
     <div class=ts>2:51 AM</div>
     <div class="bub ok"><span class=hd>Warning expired</span>
       The Tornado Warning for your address has expired. That means the warning ended,
-      not that the weather is done. We are still watching.</div>
+      has ended.</div>
    </div>
   </div>
  </div>
@@ -16137,13 +16180,13 @@ __WV_HEADER__
         <div class="bub warn"><span class=hd>Severe Thunderstorm Warning</span>
           A Severe Thunderstorm Warning includes your address (418 Prairie Rose Dr,
           Norman, OK) until 7:15 PM. The Weather Service lists wind to 60 mph and hail
-          up to 1 inch. Move indoors, away from windows. We'll text you when it expires.</div>
+          up to 1 inch. Move indoors, away from windows. We'll text you when it ends.</div>
         <div class=ts>Tuesday 7:19 PM</div>
         <div class="bub ok"><span class=hd>Warning expired</span>
           The Severe Thunderstorm Warning for your address has expired. The warning
-          ended, not the weather. We are still watching.</div>
+          has ended.</div>
       </div>
-      <div class=phcap><b>A warning, then word when it expires.</b><br>Nothing in between, and
+      <div class=phcap><b>A warning, then word when it ends.</b><br>Nothing in between, and
       nothing when the storm misses you.</div>
     </div>
 
@@ -16158,11 +16201,11 @@ __WV_HEADER__
           <div style="font-size:12px;color:#8FA6C6">Tornado warning &middot; spoken twice</div></div></div>
         <div class="bub warn"><span class=hd>Tornado Warning</span>
           A Tornado Warning includes your address (Mom's house) until 2:45 AM. Take shelter
-          now: interior room, lowest floor, away from windows. We'll text you when it expires.</div>
+          now: interior room, lowest floor, away from windows. We'll text you when it ends.</div>
         <div class=ts>Saturday 2:51 AM</div>
         <div class="bub ok"><span class=hd>Warning expired</span>
           The Tornado Warning for your address has expired. The warning ended, not the
-      weather. We are still watching.</div>
+      has ended.</div>
       </div>
       <div class=phcap><b>Tornado warnings ring the phone.</b><br>A text at 2 AM gets slept
       through. A ringing phone does not.</div>
@@ -29907,7 +29950,7 @@ __WV_HEADER__
       <div class=tstamp>Tuesday 7:19 PM</div>
       <div class="bub ok"><span class=hd>Warning expired</span>
         The Severe Thunderstorm Warning for your address has expired. The warning ended,
-        not the weather. We are still watching.</div>
+        has ended.</div>
     </div>
    </div>
   </div>
@@ -29931,7 +29974,7 @@ __WV_HEADER__
       <div class=tstamp>Saturday 2:51 AM</div>
       <div class="bub ok"><span class=hd>Warning expired</span>
         The Tornado Warning for your address has expired. The warning ended, not the
-      weather. We are still watching.</div>
+      has ended.</div>
     </div>
    </div>
    <div>
@@ -47572,13 +47615,42 @@ def _autosend_missed_pro_briefs() -> None:
 # Severe events we page Mets for. Other NWS event types (Special Weather
 # Statement, Hydrologic Outlook, etc.) are informational and don't warrant
 # waking the on-duty Met. We can expand this list over time.
+# Dec 15, 2026. This list is the server-side filter on the Weather
+# Service poll, so anything missing here is never downloaded at all. It
+# used to hold six events, none of which were in the All-Season pack.
+# That is why the pack never delivered a single alert: the geometry bug
+# further down would have thrown them away too, but they never arrived
+# to be thrown away. Every event Stormline can send must appear here.
 _NWS_SEVERE_EVENTS = (
+    # Short-fuse, storm-based polygons
     "Tornado Warning",
     "Severe Thunderstorm Warning",
     "Flash Flood Warning",
+    "Snow Squall Warning",
+    # Advance notice
     "Tornado Watch",
     "Severe Thunderstorm Watch",
+    # Water
     "Flood Warning",
+    "Flood Advisory",
+    # Winter
+    "Winter Storm Warning",
+    "Ice Storm Warning",
+    "Blizzard Warning",
+    "Winter Weather Advisory",
+    # Temperature
+    "Freeze Warning",
+    "Hard Freeze Warning",
+    "Frost Advisory",
+    "Extreme Cold Warning",
+    "Cold Weather Advisory",
+    "Extreme Heat Warning",
+    "Excessive Heat Warning",
+    # Wind, visibility, air
+    "High Wind Warning",
+    "Wind Advisory",
+    "Dense Fog Advisory",
+    "Air Quality Alert",
 )
 
 
@@ -47625,6 +47697,9 @@ def _fetch_active_nws_alerts() -> list:
         # is the "County, ST; County, ST" list we match against.
         geocode = props.get("geocode") or {}
         same_codes = geocode.get("SAME") or []
+        # UGC is the zone list (INZ046). SAME is every county the zone
+        # touches. Zone first, county only as a fallback.
+        ugc_codes = geocode.get("UGC") or []
         match_mode = "polygon" if has_polygon else "county"
         expires_str = props.get("expires") or props.get("ends")
         expires_ms = None
@@ -47652,6 +47727,9 @@ def _fetch_active_nws_alerts() -> list:
             "geometry": geom if has_polygon else None,
             "match_mode": match_mode,
             "same_codes": same_codes,
+            "ugc_codes": ugc_codes,
+            "message_type": props.get("messageType") or "",
+            "vtec": (props.get("parameters") or {}).get("VTEC") or [],
             "expires_at": expires_ms,
             # NWS tags for the warning graphic (Aug 9, 2026)
             "parameters": props.get("parameters") or {},
@@ -49107,7 +49185,6 @@ _NWS_UA = {"User-Agent": "WeatherValet (michael@weathervalet.com)",
 # inch does more damage than six inches of snow (Michael, Sep 2026).
 _WW_SNOW_IN = 1.0
 _WW_ICE_IN = 0.01
-_WW_FIRST_SNOW_IN = 0.1
 
 
 def _nws_grid_url(lat, lng, cached=None):
@@ -49165,11 +49242,56 @@ def _nws_winter_totals(grid_url, tz_name):
 
 
 def _ww_phrase_amount(inches):
-    """A wide, honest range. NWS publishes one number; at these lead
-    times presenting it as a point value would overstate confidence."""
-    lo = max(1, int(round(inches * 0.6)))
-    hi = max(lo + 1, int(round(inches * 1.4)))
-    return f"{lo} to {hi} inches"
+    """The Weather Service's own number, rounded, and nothing else.
+
+    This used to widen their figure into a range, turning 3 inches into
+    "2 to 4 inches". The reasoning was that a point value overstates
+    confidence days out, which is true, but it meant Stormline was the
+    one making that call. Michael's rule is that we never say something
+    the Weather Service did not, so the invented range is gone
+    (Dec 15, 2026).
+
+    Rounding is presentation, not a forecast: the grid gives 3.14 inches
+    and no crew needs two decimal places. "About" hedges the rounding,
+    not the forecast.
+
+    Where a Winter Storm Warning is actually in force, subscribers get
+    the Weather Service's own range anyway, because the warning relay
+    quotes their WHAT text verbatim ("Total snow accumulations between
+    2 and 4 inches"). This function only phrases the days-ahead
+    heads-up, which is built from gridpoint data that carries a single
+    number and no range at all.
+    """
+    n = int(round(float(inches or 0)))
+    if n <= 1:
+        return "about an inch"
+    return f"about {n} inches"
+
+
+def _ww_when(best_day: str, lead: int) -> str:
+    """Say the day the way a person would.
+
+    Dec 15, 2026 (Michael): the message said "Tuesday" on a Tuesday, so
+    he could not tell whether it meant today or Tuesday next week. A bare
+    weekday name is ambiguous for exactly the days that matter most.
+    """
+    if not best_day:
+        return ""
+    if lead <= 0:
+        return "today"
+    if lead == 1:
+        return "tomorrow"
+    try:
+        d = datetime.strptime(best_day, "%Y-%m-%d")
+    except Exception:
+        return ""
+    if lead <= 6:
+        return d.strftime("%A")
+    # A week or more out, the weekday alone comes back around. Date it.
+    n = d.day
+    suffix = ("th" if 11 <= n <= 13
+              else {1: "st", 2: "nd", 3: "rd"}.get(n % 10, "th"))
+    return f"{d.strftime('%A')} the {n}{suffix}"
 
 
 def _ww_ice_phrase(inches):
@@ -49200,9 +49322,8 @@ def _winter_watch_pass() -> int:
     """Automated snow and ice heads-up for All-Season subscribers, from
     NWS gridpoint data. Speaks on meaningful change, not on a schedule
     (Michael, Sep 2026). Stages: 3-7 days = a system is showing up,
-    1-2 days = amounts. Ice at any measurable amount. The first
-    measurable snow of the season always sends, because nobody has
-    recalibrated their driving yet.
+    1-2 days = amounts. Snow from an inch, ice at any measurable
+    amount.
 
     Dec 14, 2026: internal rows used to be excluded here. They were not
     excluded from the NWS warning relay, so a watcher row got tornado and
@@ -49237,6 +49358,7 @@ def _winter_watch_pass() -> int:
                          LEFT JOIN winter_watch_state w ON w.sentry_id = s.id
                         WHERE s.status = 'active'
                           AND COALESCE(s.pack_allseason, FALSE) = TRUE
+                          AND s.sms_opted_out_at IS NULL
                           AND s.lat IS NOT NULL AND s.lng IS NOT NULL
                           AND (s.group_id IS NULL OR s.group_id = s.id)""")
                 rows = cur.fetchall() or []
@@ -49289,10 +49411,16 @@ def _winter_watch_pass() -> int:
             lead = ((datetime.strptime(best_day, "%Y-%m-%d").date() - today).days
                     if best_day else 99)
 
-            season = today.year if today.month >= 7 else today.year - 1
-            first_snow = (snow >= _WW_FIRST_SNOW_IN
-                          and (r.get("first_snow_season") or 0) != season)
-            meets = (snow >= _WW_SNOW_IN or ice >= _WW_ICE_IN or first_snow)
+            # Removed Dec 15, 2026 (Michael): the "first snow of the
+            # season" line. The flag only ever knew about snow this
+            # service had TEXTED about, not snow that fell, so anyone who
+            # subscribed mid-winter was told their next dusting was their
+            # first. It did exactly that to Michael the morning after he
+            # shovelled 2-4 inches. Knowing a subscriber's real first
+            # snow means checking observed history per address across the
+            # whole country, which is not worth an archive call each.
+            # The 1-inch bar now governs on its own.
+            meets = (snow >= _WW_SNOW_IN or ice >= _WW_ICE_IN)
 
             told_snow = float(r.get("told_snow_in") or 0)
             told_ice = float(r.get("told_ice_in") or 0)
@@ -49301,9 +49429,16 @@ def _winter_watch_pass() -> int:
             stage = 3 if lead <= 2 else (2 if lead <= 7 else 0)
 
             body = None
-            where = (r.get("label") or "").strip() or "your address"
-            when_txt = (datetime.strptime(best_day, "%Y-%m-%d")
-                        .strftime("%A") if best_day else "")
+            # Name the place. "your address" is useless to anyone with
+            # more than one on the account, and the warning relay has
+            # always fallen back to the street address. This was the one
+            # path that did not. (Michael, Dec 15, 2026.)
+            where = ((r.get("label") or "").strip()
+                     or (r.get("address") or "").strip()
+                     or "your address")
+            when_txt = _ww_when(best_day, lead)
+            # "by today" and "at your address Thursday" both read wrong.
+            when_p = when_txt if lead <= 1 else f"on {when_txt}"
 
             if not meets:
                 # Storm we were tracking has fallen apart: say so once.
@@ -49311,16 +49446,11 @@ def _winter_watch_pass() -> int:
                                                   or told_ice >= _WW_ICE_IN):
                     body = (f"WeatherValet Stormline: that system has trended "
                             f"down. The Weather Service now shows less than "
-                            f"an inch for {where}. We are still watching it.")
+                            f"an inch for {where}.")
                     best_day, snow, ice, stage = None, 0, 0, 0
                 else:
                     skipped["below_threshold"] += 1
                     continue
-            elif first_snow:
-                body = (f"WeatherValet Stormline: first snow of the season for "
-                        f"{where}, {when_txt}. Even a dusting is slick on cold "
-                        f"pavement, and bridges ice before roads do. We will "
-                        f"have amounts as it gets closer.")
             elif ice >= _WW_ICE_IN and ice * 40 >= snow:
                 if stage == 3:
                     # State the hazard; do not issue instructions. The
@@ -49330,7 +49460,7 @@ def _winter_watch_pass() -> int:
                             if ice >= 0.25 else
                             "Ice makes driving and walking hazardous.")
                     body = (f"WeatherValet Stormline: the Weather Service expects "
-                            f"{_ww_ice_phrase(ice)} at {where} {when_txt}. {harm}")
+                            f"{_ww_ice_phrase(ice)} at {where} {when_p}. {harm}")
                 else:
                     body = (f"WeatherValet Stormline: the Weather Service is "
                             f"showing freezing rain or sleet for {where} around "
@@ -49338,13 +49468,13 @@ def _winter_watch_pass() -> int:
                             f"watching it.")
             elif stage == 3:
                 body = (f"WeatherValet Stormline: the Weather Service expects "
-                        f"{_ww_phrase_amount(snow)} at {where} by {when_txt}. "
+                        f"{_ww_phrase_amount(snow)} at {where} {when_p}. "
                         f"We will tell you if that changes.")
             else:
                 body = (f"WeatherValet Stormline: the Weather Service is showing "
                         f"a winter system for {where} around {when_txt}. Too "
                         f"early for amounts, and the forecast will likely change "
-                        f"over the next few days. We are watching it and will "
+                        f"over the next few days. We will "
                         f"update you as it gets closer.")
 
             # Speak only on meaningful change.
@@ -49382,8 +49512,7 @@ def _winter_watch_pass() -> int:
                              grid_url = EXCLUDED.grid_url,
                              updated_at = EXCLUDED.updated_at""",
                         (r["id"], best_day, snow, ice, stage, now_ms,
-                         season if first_snow else r.get("first_snow_season"),
-                         grid, now_ms))
+                         r.get("first_snow_season"), grid, now_ms))
             sent += 1
             print(f"[winter-watch] sent id={r['id']} day={best_day} "
                   f"snow={snow} ice={ice} stage={stage}", flush=True)
@@ -49591,7 +49720,7 @@ def _stormline_renewal_notice_pass() -> int:
 
         body = (f"WeatherValet Stormline: your subscription renews on {when} "
                 f"for {price}. "
-                f"We are still watching {where}.{school_line} "
+                f"{where} stays covered.{school_line} "
                 f"Nothing to do if you want to keep it. "
                 f"To change or cancel, reply to this text or email "
                 f"hello@weathervalet.ai.")
@@ -49604,9 +49733,9 @@ def _stormline_renewal_notice_pass() -> int:
             if r.get("email"):
                 html = (f"<p>Your Stormline subscription renews on "
                         f"<b>{_html_escape(when)}</b> for <b>{price}</b>.</p>"
-                        f"<p>We are still watching "
-                        f"<b>{_html_escape(where)}</b> for official National "
-                        f"Weather Service warnings, day and night."
+                        f"<p><b>{_html_escape(where)}</b> stays covered for "
+                        f"official National Weather Service warnings, day "
+                        f"and night."
                         f"{_html_escape(school_line)}</p>"
                         f"<p>You do not need to do anything to keep it. To "
                         f"change your settings"
@@ -49737,8 +49866,12 @@ def _stormline_daily_body(fc: dict, where: str) -> str:
     if not line:
         return ""
     head = f"WeatherValet Stormline Daily for {where}:"
-    tail = ("Automated summary of the National Weather Service forecast. "
-            "Not written by a Meteorologist.")
+    # Dec 15, 2026 (Michael): shortened from "Automated summary of the
+    # National Weather Service forecast. Not written by a Meteorologist."
+    # Saves 31 characters on every daily text, and "not reviewed" is the
+    # stronger claim anyway: reviewed is a lower bar than written, so
+    # saying it is not even reviewed concedes more, not less.
+    tail = "Automated NWS forecast summary (not meteorologist-reviewed)."
     return f"{head} {line} {tail}"
 
 
@@ -49754,6 +49887,7 @@ def _stormline_daily_pass() -> int:
                                FROM sentry_subscribers
                                WHERE status = 'active' AND daily = TRUE
                                  AND lat IS NOT NULL
+                                 AND sms_opted_out_at IS NULL
                                LIMIT 500""")
                 rows = cur.fetchall() or []
     except Exception as e:
@@ -50248,7 +50382,13 @@ def _warning_map_for_alert(alert: dict):
     return url
 
 
-_SENTRY_EVENTS = ("Tornado Warning", "Severe Thunderstorm Warning", "Flash Flood Warning")
+# Base Stormline. The two watches and the river-flood warning joined on
+# Dec 15, 2026: a watch is the few hours of notice before the warning
+# these subscribers already pay for, and a Flood Warning is a different
+# hazard from a Flash Flood Warning, not a duplicate of it.
+_SENTRY_EVENTS = ("Tornado Warning", "Severe Thunderstorm Warning",
+                  "Flash Flood Warning", "Flood Warning",
+                  "Tornado Watch", "Severe Thunderstorm Watch")
 
 # All-Season pack (Aug 18, 2026). Deliberately warnings plus the two frost
 # headlines gardeners actually act on. Advisories that fire dozens of times a
@@ -50265,7 +50405,15 @@ _SENTRY_PACK_EVENTS = (
     "Winter Storm Warning", "Ice Storm Warning", "Blizzard Warning",
     "Snow Squall Warning", "Winter Weather Advisory",
     "Freeze Warning", "Hard Freeze Warning", "Frost Advisory",
-    "Extreme Heat Warning", "Excessive Heat Warning", "High Wind Warning",
+    # Dec 15, 2026: the Weather Service retired Wind Chill Warning and
+    # Advisory in 2024. The pack carried extreme heat and nothing for
+    # cold, which is an odd gap in Indiana and Kansas.
+    "Extreme Cold Warning", "Cold Weather Advisory",
+    "Extreme Heat Warning", "Excessive Heat Warning",
+    "High Wind Warning", "Wind Advisory",
+    # Dec 15, 2026: fog closes schools and air quality matters to anyone
+    # with a child who has trouble breathing.
+    "Dense Fog Advisory", "Air Quality Alert",
 )
 _SENTRY_ALL_EVENTS = _SENTRY_EVENTS + _SENTRY_PACK_EVENTS
 
@@ -50275,6 +50423,12 @@ _SENTRY_ALL_EVENTS = _SENTRY_EVENTS + _SENTRY_PACK_EVENTS
 # we relay, we do not tell people what to do.
 _SENTRY_ACT_NOW = ("Tornado Warning", "Severe Thunderstorm Warning",
                    "Flash Flood Warning", "Snow Squall Warning")
+
+# Events that get a follow-up text when they are over for that address.
+# Only the short-fuse storms: a watch simply lapses, and a freeze warning
+# ending at 3 AM is a text nobody wanted.
+_SENTRY_ENDED_EVENTS = ("Tornado Warning", "Severe Thunderstorm Warning",
+                        "Flash Flood Warning", "Snow Squall Warning")
 
 
 def _nws_what_line(alert: dict) -> str:
@@ -50335,6 +50489,25 @@ _SENTRY_SAFETY = {
     "Freeze Warning": "Temperatures will be low enough to kill tender plants and freeze exposed pipes.",
     "Hard Freeze Warning": "A hard freeze kills unprotected plants and can burst exposed pipes and spigots.",
     "Frost Advisory": "Frost is likely tonight and will damage tender plants.",
+    "Extreme Cold Warning": "Cold at this level causes frostbite on exposed "
+                            "skin in minutes and can burst pipes.",
+    "Cold Weather Advisory": "Cold at this level is hazardous for anyone "
+                             "outdoors for long, and for unprotected pipes.",
+    "Wind Advisory": "Winds this strong move unsecured objects and make "
+                     "high-sided vehicles hard to handle.",
+    "Dense Fog Advisory": "Visibility is down to a quarter mile or less, "
+                          "which makes driving hazardous.",
+    "Air Quality Alert": "Air quality is unhealthy for sensitive groups, "
+                         "including children, older adults and anyone with "
+                         "heart or lung conditions.",
+    "Flood Warning": "Flooding is occurring or about to occur in the "
+                     "warned area.",
+    "Flood Advisory": "Minor flooding is possible in low-lying and "
+                      "poor-drainage areas.",
+    "Tornado Watch": "Conditions are favorable for tornadoes in and near "
+                     "the watch area.",
+    "Severe Thunderstorm Watch": "Conditions are favorable for severe "
+                                 "thunderstorms in and near the watch area.",
     "Winter Weather Advisory": "Snow or ice at this level makes roads slick, "
                                "especially bridges and ramps.",
     "Extreme Heat Warning": "Heat at this level causes heat illness, especially for older people and anyone working outdoors.",
@@ -50377,6 +50550,178 @@ def _sentry_hazard_line(alert: dict) -> str:
     return "The Weather Service lists " + " and ".join(bits) + ". "
 
 
+# How long an address must be out of a warning before we say it ended.
+# Emergency managers reviewing the Weather Service's moving-polygon work
+# worried that a wobbling storm would put locations in and out of a
+# warning repeatedly. This is the guard against texting somebody "ended"
+# and then warning them again four minutes later.
+_SENTRY_EXIT_DEBOUNCE_MS = 6 * 60 * 1000
+
+# Ordered weakest to strongest. A warning that climbs this ladder earns
+# one more text; one that stays put does not.
+_SENTRY_TIERS = ("", "CONSIDERABLE", "DESTRUCTIVE", "CATASTROPHIC")
+
+
+def _sentry_vtec_key(alert: dict) -> str:
+    """A stable identity for one warning across all its updates.
+
+    The Weather Service's VTEC string looks like:
+        /O.NEW.KIND.TO.W.0042.261215T2108Z-261215T2145Z/
+    Office, phenomenon, significance and the four-digit event tracking
+    number together identify the event; the action and the times change
+    with every update. The CAP message id changes too, which is why it
+    cannot be the key.
+
+    Falls back to the message id when no VTEC is present, which is the
+    case for products like air quality alerts.
+    """
+    for raw in (alert.get("vtec") or []):
+        parts = str(raw).strip("/").split(".")
+        if len(parts) >= 6:
+            office, phenom, sig, etn = parts[2], parts[3], parts[4], parts[5]
+            etn = etn.split("-")[0]
+            return f"{office}.{phenom}.{sig}.{etn}"
+    return alert.get("nws_id") or ""
+
+
+def _sentry_damage_tier(alert: dict) -> str:
+    """How bad the Weather Service says this particular storm is.
+
+    A tornado emergency is not its own event name: the event stays
+    "Tornado Warning" and the tornado damage threat becomes CATASTROPHIC,
+    or CONSIDERABLE for a particularly dangerous situation. A severe
+    thunderstorm escalates the same way through its own threat field.
+    """
+    params = alert.get("parameters") or {}
+    for field in ("tornadoDamageThreat", "thunderstormDamageThreat"):
+        vals = params.get(field) or []
+        for v in vals:
+            v = str(v).strip().upper()
+            if v in _SENTRY_TIERS and v:
+                return v
+    return ""
+
+
+def _sentry_tier_rank(tier: str) -> int:
+    try:
+        return _SENTRY_TIERS.index((tier or "").upper())
+    except ValueError:
+        return 0
+
+
+def _sentry_escalation_line(event: str, tier: str) -> str:
+    """What to say when a warning gets worse while it is already running."""
+    if tier == "CATASTROPHIC":
+        return ("This is now a TORNADO EMERGENCY. A confirmed large and "
+                "destructive tornado. Take shelter immediately: interior "
+                "room, lowest floor, away from windows.")
+    if tier == "CONSIDERABLE" and event == "Tornado Warning":
+        return ("This tornado warning has been upgraded to a PARTICULARLY "
+                "DANGEROUS SITUATION. Take shelter now: interior room, "
+                "lowest floor, away from windows.")
+    if tier == "DESTRUCTIVE":
+        return ("This storm has been upgraded to DESTRUCTIVE: 80 mph winds "
+                "or baseball-size hail. Move to an interior room away "
+                "from windows.")
+    if tier == "CONSIDERABLE":
+        return ("This storm has been upgraded: 70 mph winds or golfball "
+                "hail. Move indoors, away from windows.")
+    return ""
+
+
+def _nws_zone_for(lat, lng):
+    """Resolve an address to its NWS forecast zone and county UGC.
+
+    The points endpoint hands back both as URLs:
+      forecastZone .../zones/forecast/INZ046  -> INZ046
+      county       .../zones/county/INC011    -> INC011
+
+    Zone-based alerts (winter, wind, fog, heat, cold, air quality) name
+    zones. Matching on county instead would over-alert, because the feed
+    lists every county a zone touches and a zone can split a county.
+    Resolved once per address and cached: an address does not move.
+    """
+    try:
+        req = urllib.request.Request(
+            f"https://api.weather.gov/points/{float(lat):.4f},{float(lng):.4f}",
+            headers=_NWS_UA)
+        with urllib.request.urlopen(req, timeout=12) as resp:
+            props = (json.loads(resp.read().decode("utf-8"))
+                     .get("properties") or {})
+    except Exception as e:
+        print(f"[sentry-zone] lookup failed {lat},{lng}: {e!r}", flush=True)
+        return None, None
+
+    def _tail(url):
+        u = (url or "").rstrip("/")
+        return u.rsplit("/", 1)[-1].upper() if u else None
+
+    return _tail(props.get("forecastZone")), _tail(props.get("county"))
+
+
+def _sentry_ensure_zone(sub) -> tuple:
+    """Return (zone, county_ugc) for a Stormline row, resolving and
+    storing them the first time.
+
+    Retried at most once a day on failure, so an address the Weather
+    Service cannot place does not burn a lookup every single tick.
+    """
+    zone, county = sub.get("nws_zone"), sub.get("nws_county_ugc")
+    if zone or county:
+        return zone, county
+    now_ms = int(time.time() * 1000)
+    last = sub.get("zone_checked_at") or 0
+    if now_ms - int(last) < 24 * 3600 * 1000:
+        return None, None
+    zone, county = _nws_zone_for(sub.get("lat"), sub.get("lng"))
+    try:
+        with db() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """UPDATE sentry_subscribers
+                          SET nws_zone = COALESCE(%s, nws_zone),
+                              nws_county_ugc = COALESCE(%s, nws_county_ugc),
+                              zone_checked_at = %s
+                        WHERE id = %s""",
+                    (zone, county, now_ms, sub.get("id")))
+    except Exception as e:
+        print(f"[sentry-zone] save failed id={sub.get('id')}: {e!r}", flush=True)
+    if zone or county:
+        print(f"[sentry-zone] id={sub.get('id')} -> zone={zone} county={county}",
+              flush=True)
+    return zone, county
+
+
+def _sentry_alert_covers(alert: dict, sub, geom_str) -> bool:
+    """Does this alert cover this address?
+
+    Storm-based alerts carry a polygon, so the answer is geometric and
+    exact. Everything else names forecast zones, and the honest match is
+    the address's own zone. County is the fallback for the rare alert
+    that lists counties and no zone.
+    """
+    if geom_str:
+        return _point_in_polygon_geojson(sub["lat"], sub["lng"], geom_str)
+
+    ugc = {str(c).upper() for c in (alert.get("ugc_codes") or [])}
+    same = {str(c) for c in (alert.get("same_codes") or [])}
+    if not ugc and not same:
+        return False
+
+    zone, county = _sentry_ensure_zone(sub)
+    if zone and zone in ugc:
+        return True
+    if county and county in ugc:
+        return True
+    # SAME codes are 6-digit (0 + 5-digit county FIPS); a county UGC is
+    # two letters, a C, then the 3-digit county code. Compare the tail.
+    if county and len(county) >= 6 and same:
+        state_c, num = county[:2], county[-3:]
+        if any(c.endswith(num) for c in same):
+            return True
+    return False
+
+
 def _sentry_relay_warning(alert: dict) -> int:
     """Sentry core (Aug 15, 2026): text every ACTIVE Sentry address inside
     the warning polygon, once per (warning, subscriber), with the map for
@@ -50388,20 +50733,28 @@ def _sentry_relay_warning(alert: dict) -> int:
         return 0
     pack_only = event in _SENTRY_PACK_EVENTS
     geom = alert.get("geometry")
-    if not geom:
-        return 0
-    geom_str = json.dumps(geom)
+    # Dec 15, 2026. This used to be `if not geom: return 0`, which threw
+    # away every zone-based alert: winter, wind, fog, heat, cold, air
+    # quality. Ten of the eleven All-Season hazards. The Pro path four
+    # lines below had always handled them. Stormline never did, so the
+    # pack people paid extra for delivered nothing from the day it
+    # launched. A missing polygon now means match by zone, not give up.
+    geom_str = json.dumps(geom) if geom else None
     now_ms = int(time.time() * 1000)
+    cols = ("""id, phone, phone2, address, label, lat, lng, tornado_call,
+               nws_zone, nws_county_ugc, zone_checked_at""")
     with db() as conn:
         with conn.cursor() as cur:
             if pack_only:
-                cur.execute("""SELECT id, phone, phone2, address, label, lat, lng, tornado_call
+                cur.execute(f"""SELECT {cols}
                                FROM sentry_subscribers WHERE status = 'active'
-                               AND lat IS NOT NULL AND pack_allseason = TRUE""")
+                               AND lat IS NOT NULL AND pack_allseason = TRUE
+                               AND sms_opted_out_at IS NULL""")
             else:
-                cur.execute("""SELECT id, phone, phone2, address, label, lat, lng, tornado_call
+                cur.execute(f"""SELECT {cols}
                                FROM sentry_subscribers WHERE status = 'active'
-                               AND lat IS NOT NULL""")
+                               AND lat IS NOT NULL
+                               AND sms_opted_out_at IS NULL""")
             subs = cur.fetchall()
     if not subs:
         return 0
@@ -50409,26 +50762,67 @@ def _sentry_relay_warning(alert: dict) -> int:
     # ledger; if its send fired before the subscriber relay built the map,
     # Stormline texts went out imageless forever. Both paths now share the
     # same build-or-fetch with retry.
-    map_url = _warning_map_url_for(alert)
+    vtec_key = _sentry_vtec_key(alert)
+    tier = _sentry_damage_tier(alert)
+    tier_rank = _sentry_tier_rank(tier)
+    map_url = _warning_map_url_for(alert) if geom_str else None
+    # One text per phone, however many of this subscriber's addresses the
+    # alert covers. Three addresses in one tornado warning used to mean
+    # three texts seconds apart. The welcome text has always collapsed
+    # per phone; the relay never did. Dec 15, 2026.
+    texted_phones = set()
     sent = 0
     for sub in subs:
         try:
-            if not _point_in_polygon_geojson(sub["lat"], sub["lng"], geom_str):
+            if not _sentry_alert_covers(alert, sub, geom_str):
                 continue
+            # Have we already told this address about this warning, at
+            # this severity or worse? Keyed on the Weather Service's own
+            # event number, so a forecaster trimming the polygon every
+            # ten minutes does not produce a text every ten minutes.
+            escalated = False
+            with db() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """SELECT COALESCE(damage_tier,'') AS damage_tier
+                             FROM sentry_relay_log
+                            WHERE sentry_id = %s AND vtec_key = %s
+                            ORDER BY warned_at DESC LIMIT 1""",
+                        (sub["id"], vtec_key))
+                    prior = cur.fetchone()
+            if prior is not None:
+                if tier_rank <= _sentry_tier_rank(prior["damage_tier"]):
+                    # Same storm, no worse than when we last spoke. Say
+                    # nothing, but clear any pending exit: they are back
+                    # inside a polygon that had moved off them, and the
+                    # expiry may have been extended.
+                    with db() as conn:
+                        with conn.cursor() as c2:
+                            c2.execute(
+                                """UPDATE sentry_relay_log
+                                      SET exit_seen_at = NULL,
+                                          alert_expires_at = COALESCE(%s, alert_expires_at)
+                                    WHERE sentry_id = %s AND vtec_key = %s
+                                      AND allclear_at IS NULL""",
+                                (alert.get("expires_at"), sub["id"], vtec_key))
+                    continue
+                escalated = True
+
             with db() as conn:
                 with conn.cursor() as cur:
                     cur.execute(
                         """INSERT INTO sentry_relay_log
                              (nws_alert_id, sentry_id, event, area_desc,
-                              alert_expires_at, warned_at)
-                           VALUES (%s,%s,%s,%s,%s,%s)
+                              alert_expires_at, warned_at, vtec_key,
+                              damage_tier)
+                           VALUES (%s,%s,%s,%s,%s,%s,%s,%s)
                            ON CONFLICT (nws_alert_id, sentry_id) DO NOTHING
                            RETURNING sentry_id""",
                         (alert.get("nws_id"), sub["id"], event,
                          (alert.get("area_desc") or "")[:200],
-                         alert.get("expires_at"), now_ms))
+                         alert.get("expires_at"), now_ms, vtec_key, tier))
                     claimed = cur.fetchone() is not None
-            if not claimed:
+            if not claimed and not escalated:
                 continue
             until = _relay_local_time(alert.get("expires_at"), None)
             where = sub.get("label") or sub["address"]
@@ -50439,6 +50833,23 @@ def _sentry_relay_warning(alert: dict) -> int:
             # "A Ice Storm Warning" and "A Extreme Heat Warning" have been
             # going out since the pack launched (caught Nov 5, 2026).
             article = "An" if event[:1].upper() in "AEIOU" else "A"
+            if escalated:
+                esc = _sentry_escalation_line(event, tier)
+                body = (f"{prefix}WeatherValet Stormline: {esc} "
+                        f"Your address ({where}) is in the warned area.")
+                targets = [sub["phone"]] + ([sub["phone2"]] if sub.get("phone2") else [])
+                for tphone in targets:
+                    key = (_phone_last10(tphone) or (tphone or "").strip(),
+                           vtec_key, tier)
+                    if key in texted_phones:
+                        continue
+                    texted_phones.add(key)
+                    send_sms(tphone, body, media_url=(map_url or None))
+                sent += 1
+                print(f"[sentry] escalation {event} -> {tier} "
+                      f"to sub {sub['id']}", flush=True)
+                continue
+
             body = f"{prefix}WeatherValet Stormline: {article} {event} includes your address ({where})"
             body += f" until {until}." if until else "."
             # What this storm will do, in the Weather Service's words. The
@@ -50459,11 +50870,20 @@ def _sentry_relay_warning(alert: dict) -> int:
                     body += " " + _SENTRY_SAFETY[event].strip()
             # All-clear only follows the storm warnings. Nobody needs a 3 AM
             # text saying the freeze warning ended.
-            if not pack_only:
-                body += " We'll text you when the warning expires."
+            if event in _SENTRY_ENDED_EVENTS:
+                body += " We'll text you when it ends."
             targets = [sub["phone"]] + ([sub["phone2"]] if sub.get("phone2") else [])
             delivered = False
             for tphone in targets:
+                # Fall back to the raw string: _phone_last10 returns ""
+                # for anything under ten digits, and one unparseable
+                # number would otherwise share a key with every other
+                # one and silence them all for this alert.
+                key = (_phone_last10(tphone) or (tphone or "").strip(),
+                       vtec_key, tier)
+                if key in texted_phones:
+                    continue
+                texted_phones.add(key)
                 if send_sms(tphone, body, media_url=(map_url or None)):
                     delivered = True
             if delivered:
@@ -50487,6 +50907,122 @@ def _sentry_relay_warning(alert: dict) -> int:
     return sent
 
 
+def _sentry_exit_pass(active_alerts) -> int:
+    """Say "ended" when the storm is over for THIS address.
+
+    Three things used to be invisible, because the ended text fired only
+    when the stored expiry time passed:
+
+      - the Weather Service cancelling a warning early, which it does
+        often once a storm weakens;
+      - the storm simply moving past an address while the warning runs
+        on for everybody downstream;
+      - a warning quietly dropping out of the feed.
+
+    All three look the same from here: this address is no longer covered
+    by any live alert carrying this event number. So that is what we
+    check, every tick, against the alert list we already fetched.
+
+    The debounce matters. A storm that wobbles can put an address out of
+    the warned area and back in within minutes, and "it has ended"
+    followed by a fresh warning is worse than saying nothing.
+    """
+    now_ms = int(time.time() * 1000)
+
+    # Index the live alerts by event number, keeping the geometry so we
+    # can ask whether this particular address is still inside.
+    live = {}
+    for a in (active_alerts or []):
+        if (a.get("event") or "") not in _SENTRY_ENDED_EVENTS:
+            continue
+        live.setdefault(_sentry_vtec_key(a), []).append(a)
+
+    try:
+        with db() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """SELECT l.nws_alert_id, l.sentry_id, l.event, l.vtec_key,
+                              l.exit_seen_at, l.alert_expires_at,
+                              s.phone, s.phone2, s.address, s.label,
+                              s.lat, s.lng, s.nws_zone, s.nws_county_ugc,
+                              s.zone_checked_at
+                         FROM sentry_relay_log l
+                         JOIN sentry_subscribers s ON s.id = l.sentry_id
+                        WHERE l.allclear_at IS NULL
+                          AND l.vtec_key IS NOT NULL
+                          AND s.sms_opted_out_at IS NULL
+                          AND l.event = ANY(%s)
+                        LIMIT 500""", (list(_SENTRY_ENDED_EVENTS),))
+                open_rows = cur.fetchall() or []
+    except Exception as e:
+        print(f"[sentry-exit] query failed: {e!r}", flush=True)
+        return 0
+    if not open_rows:
+        return 0
+
+    sent = 0
+    still_in, waiting = 0, 0
+    for r in open_rows:
+        try:
+            covered = False
+            for a in live.get(r["vtec_key"], []):
+                geom = a.get("geometry")
+                gs = json.dumps(geom) if geom else None
+                if _sentry_alert_covers(a, r, gs):
+                    covered = True
+                    break
+
+            if covered:
+                still_in += 1
+                if r.get("exit_seen_at"):
+                    # They went out and came back. Forget the exit.
+                    with db() as conn:
+                        with conn.cursor() as cur:
+                            cur.execute(
+                                """UPDATE sentry_relay_log SET exit_seen_at = NULL
+                                    WHERE nws_alert_id = %s AND sentry_id = %s""",
+                                (r["nws_alert_id"], r["sentry_id"]))
+                continue
+
+            first_out = r.get("exit_seen_at")
+            if not first_out:
+                with db() as conn:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            """UPDATE sentry_relay_log SET exit_seen_at = %s
+                                WHERE nws_alert_id = %s AND sentry_id = %s""",
+                            (now_ms, r["nws_alert_id"], r["sentry_id"]))
+                waiting += 1
+                continue
+            if now_ms - int(first_out) < _SENTRY_EXIT_DEBOUNCE_MS:
+                waiting += 1
+                continue
+
+            where = (r.get("label") or "").strip() or r.get("address") or "your address"
+            body = (f"WeatherValet Stormline: the {r['event']} for your "
+                    f"address ({where}) has ended.")
+            ok = False
+            for tphone in [r["phone"]] + ([r["phone2"]] if r.get("phone2") else []):
+                if tphone and send_sms(tphone, body):
+                    ok = True
+            with db() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """UPDATE sentry_relay_log SET allclear_at = %s
+                            WHERE nws_alert_id = %s AND sentry_id = %s""",
+                        (now_ms, r["nws_alert_id"], r["sentry_id"]))
+            if ok:
+                sent += 1
+        except Exception as e:
+            print(f"[sentry-exit] row {r.get('sentry_id')} failed: {e!r}",
+                  flush=True)
+
+    if sent or waiting:
+        print(f"[sentry-exit] ended={sent} waiting={waiting} "
+              f"still_warned={still_in}", flush=True)
+    return sent
+
+
 def _sentry_allclear_pass() -> int:
     """Each tick: text the all-clear for expired warnings, once."""
     now_ms = int(time.time() * 1000)
@@ -50499,19 +51035,19 @@ def _sentry_allclear_pass() -> int:
                        FROM sentry_relay_log l
                        JOIN sentry_subscribers s ON s.id = l.sentry_id
                        WHERE l.allclear_at IS NULL
+                         AND s.sms_opted_out_at IS NULL
                          AND l.alert_expires_at IS NOT NULL
                          AND l.alert_expires_at < %s
                          AND l.event = ANY(%s)
-                       LIMIT 200""", (now_ms, list(_SENTRY_EVENTS)))
+                       LIMIT 200""", (now_ms, list(_SENTRY_ENDED_EVENTS)))
                 rows = cur.fetchall()
         for r in rows:
             try:
                 ok = False
                 for tphone in [r["phone"]] + ([r["phone2"]] if r.get("phone2") else []):
                     if send_sms(tphone,
-                                f"WeatherValet Stormline: the {r['event']} for your address "
-                                f"({r['address']}) has expired. That means the warning ended, "
-                                f"not that the weather is done. We are still watching."):
+                                f"WeatherValet Stormline: the {r['event']} for your "
+                                f"address ({r['address']}) has ended."):
                         ok = True
                 with db() as conn:
                     with conn.cursor() as cur:
@@ -50770,6 +51306,14 @@ def _process_severe_alerts() -> None:
         print(f"[nws-process] relay expiry pass failed: {e}", flush=True)
 
     # Sentry all-clears (Aug 15, 2026): same rhythm, consumer tier.
+    try:
+        # Exit first: it knows the storm has moved past an address while
+        # the warning is still running. The expiry pass below is now only
+        # a backstop, for a warning that vanishes from the feed without
+        # ever being seen to clear.
+        _sentry_exit_pass(alerts)
+    except Exception as e:
+        print(f"[nws-process] sentry exit pass failed: {e}", flush=True)
     try:
         _sentry_allclear_pass()
     except Exception as e:
@@ -64063,6 +64607,46 @@ def _sms_inbound_router_preflight():
     return ("", 204)
 
 
+_SMS_STOP_WORDS = {"STOP", "STOPALL", "UNSUBSCRIBE", "CANCEL",
+                   "END", "QUIT", "STOP ALL"}
+_SMS_START_WORDS = {"START", "UNSTOP", "YES", "RESUME"}
+
+
+def _sentry_set_opt_out(phone: str, opted_out: bool) -> int:
+    """Record (or clear) an SMS opt-out for every Stormline address on a
+    phone number.
+
+    Matched on the last ten digits, because the number Twilio reports and
+    the one we stored are not always formatted the same, and a mismatch
+    here would leave us texting somebody who asked us to stop.
+    """
+    last10 = _phone_last10(phone)
+    if not last10:
+        return 0
+    stamp = int(time.time() * 1000) if opted_out else None
+    try:
+        with db() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """UPDATE sentry_subscribers
+                          SET sms_opted_out_at = %s
+                        WHERE RIGHT(regexp_replace(COALESCE(phone,''),
+                                                   '[^0-9]', '', 'g'), 10) = %s
+                           OR RIGHT(regexp_replace(COALESCE(phone2,''),
+                                                   '[^0-9]', '', 'g'), 10) = %s
+                        RETURNING id""",
+                    (stamp, last10, last10))
+                n = len(cur.fetchall() or [])
+    except Exception as e:
+        print(f"[sms-optout] update failed for {last10}: {e!r}", flush=True)
+        return 0
+    if n:
+        word = "opted out" if opted_out else "resubscribed"
+        print(f"[sms-optout] {last10} {word}: {n} Stormline address(es)",
+              flush=True)
+    return n
+
+
 @app.post("/api/v1/sms-inbound-router")
 def sms_inbound_router():
     """Front door for ALL inbound SMS. Decides which handler to invoke
@@ -64084,6 +64668,39 @@ def sms_inbound_router():
     if not body:
         return ("<?xml version='1.0' encoding='UTF-8'?><Response/>",
                 200, {"Content-Type": "text/xml"})
+
+    # STOP and START come first, before any handler can treat the word as
+    # a message. Twilio already blocks delivery at its end; this is so we
+    # stop trying, and so an opt-out is visible rather than invisible.
+    # Twilio sends its own compliance reply, so we add none.
+    word = body.strip().upper().rstrip(".!")
+    if word in _SMS_STOP_WORDS:
+        _sentry_set_opt_out(from_phone, True)
+        return ("<?xml version='1.0' encoding='UTF-8'?><Response/>",
+                200, {"Content-Type": "text/xml"})
+    if word in _SMS_START_WORDS and _phone_last10(from_phone):
+        # START only un-stops somebody who had stopped. A bare "YES" to
+        # some other question must not quietly resubscribe anyone, so
+        # this touches only rows already marked.
+        try:
+            with db() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """SELECT 1 FROM sentry_subscribers
+                            WHERE sms_opted_out_at IS NOT NULL
+                              AND RIGHT(regexp_replace(COALESCE(phone,''),
+                                        '[^0-9]', '', 'g'), 10) = %s
+                            LIMIT 1""", (_phone_last10(from_phone),))
+                    was_out = cur.fetchone() is not None
+        except Exception:
+            was_out = False
+        if was_out:
+            _sentry_set_opt_out(from_phone, False)
+            return ("<?xml version='1.0' encoding='UTF-8'?><Response>"
+                    "<Message>You're back on. WeatherValet Stormline will "
+                    "text you when a warning includes your address."
+                    "</Message></Response>",
+                    200, {"Content-Type": "text/xml"})
 
     # Dedicated Valet Crew line (July 2026): if this text was sent TO the
     # Crew number, it's a conditions check-in regardless of the sender's
