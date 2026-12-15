@@ -221,7 +221,7 @@ ROSIE_MISSED_BRIEF_ALERTS_ENABLED = (
 
 # Backend build identity (July 2026). Bumped with every shipped app.py so
 # the Command Center's version light can prove what's actually deployed.
-BACKEND_BUILD = "0702-351"
+BACKEND_BUILD = "0702-352"
 
 # Resend key as a module-level name (July 24, 2026). Two email senders,
 # team invites and Crew welcome emails, referenced this bare name but it
@@ -28947,7 +28947,7 @@ function when(ms){ms=Number(ms); if(ms<1e12) ms*=1000;
   return new Date(ms).toLocaleDateString(undefined,{month:'short',day:'numeric',year:'numeric'});}
 function show(d){
   document.getElementById('a-login').style.display='none';
-  document.getElementById('a-sub').textContent=d.school+' - Stormline fundraiser';
+  document.getElementById('a-sub').textContent=d.school+' - WeatherValet Stormline Complete';
   var h='<div class=stats>'
     +'<div class=stat><div class=v>'+d.signups+'</div><div class=l>Payments</div></div>'
     +'<div class="stat g"><div class=v>'+money(d.earned_cents)+'</div><div class=l>Earned total</div></div>'
@@ -28988,6 +28988,18 @@ function show(d){
   // part that changes how much money arrives. Dec 15, 2026.
   var link = window.location.origin + '/fund/' + (d.slug||'');
   var c = d.campaign || {};
+  var who = d.school || "our group";
+  var blurb = "Our fundraiser this year is WeatherValet Stormline Complete.\n\n"
+    + "It sends you a text when a National Weather Service warning reaches "
+    + "your address, and another one when it has passed. You can cover up to "
+    + "three addresses, so your own house plus a college apartment or where "
+    + "your parents live in another state.\n\n"
+    + "It costs $5 a month, and " + who + " keeps 25 percent of every payment, "
+    + "this year and every year a family stays subscribed."
+    + (c.cause ? "\n\nWhat it pays for: " + c.cause
+               + (/[.!?]$/.test(c.cause) ? "" : ".") : "")
+    + "\n\nThere is nothing to deliver and no money to collect. Sign up here:\n"
+    + link;
   h = '<div class=box><b style="color:#fff">Your fundraiser link</b>'
     + '<div style="margin:8px 0 4px"><input id=c-link readonly value="'
     + esc(link) + '" style="width:100%;background:rgba(0,0,0,.3);color:#E8EEF7;'
@@ -28999,6 +29011,20 @@ function show(d){
     + 'Copy link</button>'
     + '<div style="color:#8FA6C6;font-size:13px;margin-top:9px">Every sale '
     + 'through this link is credited to you automatically.</div></div>'
+
+    + '<div class=box><b style="color:#fff">What to post</b>'
+    + '<div style="color:#8FA6C6;font-size:13.5px;margin:6px 0 10px">Paste '
+    + 'this into the newsletter, the group chat, or the email to families. '
+    + 'It already has your link in it.</div>'
+    + '<textarea id=c-blurb readonly rows=11 style="width:100%;'
+    + 'background:rgba(0,0,0,.3);color:#E8EEF7;border:1px solid '
+    + 'rgba(30,107,255,.3);border-radius:8px;padding:11px;font-size:14px;'
+    + 'line-height:1.55;font-family:inherit;resize:vertical">'
+    + esc(blurb) + '</textarea>'
+    + '<button id=c-bcopy style="background:rgba(255,255,255,.08);'
+    + 'border:1px solid rgba(30,107,255,.4);color:#C3D2E6;border-radius:8px;'
+    + 'padding:8px 14px;font-size:13.5px;cursor:pointer;font-family:inherit;'
+    + 'margin-top:9px">Copy this</button></div>'
 
     + '<div class=box><b style="color:#fff">What this fundraiser pays for</b>'
     + '<div style="color:#8FA6C6;font-size:13.5px;margin:6px 0 12px">This '
@@ -29047,6 +29073,10 @@ function show(d){
   document.getElementById('a-dash').innerHTML=h;
   document.getElementById('a-dash').style.display='block';
 
+  var bc=document.getElementById('c-bcopy');
+  if(bc){bc.addEventListener('click',function(){
+    var t=document.getElementById('c-blurb');t.select();t.setSelectionRange(0,99999);
+    try{document.execCommand('copy');bc.textContent='Copied'}catch(e){}})}
   var cp=document.getElementById('c-copy');
   if(cp){cp.addEventListener('click',function(){
     var f=document.getElementById('c-link');f.select();f.setSelectionRange(0,99999);
@@ -29141,21 +29171,23 @@ table.t td.n{color:#7EE2A8;font-weight:800}
 </style></head><body>
 __WV_HEADER__
 <div class=wrapP>
-  <h1>A fundraiser your families<br>will actually use.</h1>
+  <h1>A fundraiser your families <br>will actually use.</h1>
   <p class=lead>No catalogs. No cookie dough. No boxes in the gym. No money for
   kids to carry. Families spend $60 once a year on something they keep, and $15
   of it goes to your group. Every year it renews, you earn again.</p>
 
   <div class=quote>Stormline watches an address, not you.</div>
 
-  <div class=card>Stormline is a WeatherValet service that watches <b>one exact
-  address</b>, around the clock, for official National Weather Service warnings.
-  When a Tornado, Severe Thunderstorm, or Flash Flood Warning covers that
-  address, we send a text with the radar. Tornado Warnings also ring the phone,
-  because a notification banner is easy to sleep through.<br><br>
-  It does not follow anyone's phone around. You name the place, and we watch it
-  whether you are standing there or three states away. That is the part people
-  do not expect, and it is the reason one family often buys more than one.</div>
+  <div class=card>WeatherValet Stormline Complete watches <b>up to three exact
+  addresses</b>, around the clock, for official National Weather Service
+  warnings. Tornado, severe storm, flood, winter storm, ice, blizzard, extreme
+  cold and heat, high wind, dense fog. When a warning reaches an address they
+  named, we text them. When it has passed, we text them again, which most
+  weather apps never do. Tornado Warnings also ring the phone, because a
+  notification banner is easy to sleep through.<br><br>
+  It does not follow anyone's phone around. You name the places, and we watch
+  them whether you are standing there or three states away. That is the part
+  people do not expect, and it is the reason families fill all three.</div>
 
   <div class=kh>The question that sells it</div>
   <div class=card>
@@ -29163,8 +29195,8 @@ __WV_HEADER__
     care about?</div>
     Mom's house. Your daughter's apartment at school. Dad's assisted living
     facility. The lake cabin. Your husband's shop. The kennel where the dog
-    stays while you are gone. At $5 a month, that stops being another
-    subscription and starts being a list.
+    stays while you are gone. Three addresses are included, so at $5 a month
+    this stops being another subscription and starts being a list.
   </div>
 
   <div class=kh>Why families say yes</div>
@@ -29226,7 +29258,7 @@ __WV_HEADER__
       code.</b> Yours alone. Put it in the newsletter, the Facebook group, the
       folder that goes home Friday.</div></div>
     <div class=step><div class=stepn>2</div><div><b>Families sign up
-      themselves.</b> They pick the address, enter two phone numbers, and pay us
+      themselves.</b> They pick their addresses and pay us
       directly. Nobody collects money. Nobody delivers anything.</div></div>
     <div class=step><div class=stepn>3</div><div><b>You watch the total go up.</b>
       Your treasurer gets a dashboard showing how many signed up and exactly what
@@ -29508,6 +29540,8 @@ __CAUSE_CARD__
       <li><b>Snow and ice, days ahead.</b> What the Weather Service expects
         at your address, before the storm.</li>
       <li><b>A morning forecast</b>, every day, at an hour you pick.</li>
+      <li><b>A Tornado Warning rings your phone.</b> Not a banner you can
+        sleep through.</li>
       <li><b>Up to three addresses.</b> Your house, the rental, your
         mother's place in another state.</li>
     </ul>
