@@ -221,7 +221,7 @@ ROSIE_MISSED_BRIEF_ALERTS_ENABLED = (
 
 # Backend build identity (July 2026). Bumped with every shipped app.py so
 # the Command Center's version light can prove what's actually deployed.
-BACKEND_BUILD = "0702-332"
+BACKEND_BUILD = "0702-335"
 
 # Resend key as a module-level name (July 24, 2026). Two email senders,
 # team invites and Crew welcome emails, referenced this bare name but it
@@ -24322,19 +24322,60 @@ def _lost_days_window(trade_key: str, today=None):
     return start.isoformat(), end.isoformat()
 
 
+# Dec 12, 2026. The first real report came back at 17 lost days out of a
+# 214-day Indiana paving season — about 8%. Far too low: central Indiana
+# alone sees roughly 40 days of a tenth of an inch or more inside that
+# window, before counting cold or wind.
+#
+# The cause was the data source, not the thresholds. Open-Meteo's own
+# docs: the Historical Weather API serves surface variables like
+# temperature at 10 km but "only 25 km for atmospheric variables like
+# clouds or precipitation". A 25 km cell is most of a county. Midwest
+# summer rain is convective, so a storm that soaks one township gets
+# averaged across the cell and lands under the threshold. The literature
+# says the same thing: global models underestimate the FREQUENCY of
+# small rainfall totals at a point.
+#
+# The Historical Forecast API is the same data shape at 2 km, from 2022
+# on, which is all we need for last season. ERA5 stays as a fallback so
+# a report still builds if the newer host is down, and the source is
+# recorded on the row so a surprising number can always be traced.
+_LOST_DAY_SOURCES = [
+    ("hires", "https://historical-forecast-api.open-meteo.com/v1/forecast"),
+    ("era5", "https://archive-api.open-meteo.com/v1/archive"),
+]
+
+
 def _lost_days_fetch(lat: float, lng: float, start: str, end: str):
-    """One archive call per report. Deliberately not cached per view:
-    the result is frozen into the row at creation instead."""
-    url = ("https://archive-api.open-meteo.com/v1/archive"
-           f"?latitude={lat}&longitude={lng}"
-           f"&start_date={start}&end_date={end}"
-           "&daily=precipitation_sum,temperature_2m_max,wind_speed_10m_max"
-           "&precipitation_unit=inch&temperature_unit=fahrenheit"
-           "&wind_speed_unit=mph&timezone=auto")
-    data = _fetch_openmeteo_json(url)
-    if not data:
-        return None
-    return data.get("daily") or None
+    """One call per report. Deliberately not cached per view: the result
+    is frozen into the row at creation instead.
+
+    Returns (daily_dict, source_key) or (None, None).
+    """
+    params = (f"?latitude={lat}&longitude={lng}"
+              f"&start_date={start}&end_date={end}"
+              "&daily=precipitation_sum,temperature_2m_max,wind_speed_10m_max"
+              "&precipitation_unit=inch&temperature_unit=fahrenheit"
+              "&wind_speed_unit=mph&timezone=auto")
+    for key, host in _LOST_DAY_SOURCES:
+        try:
+            data = _fetch_openmeteo_json(host + params)
+        except Exception as e:
+            print(f"[lost-days] {key} fetch raised: {e!r}", flush=True)
+            continue
+        daily = (data or {}).get("daily") or None
+        times = (daily or {}).get("time") or []
+        precip = [p for p in ((daily or {}).get("precipitation_sum") or [])
+                  if p is not None]
+        # A host that answers with no rows, or with every rain value
+        # missing, is no better than one that did not answer.
+        if times and precip:
+            print(f"[lost-days] source={key} days={len(times)} "
+                  f"wet_days={sum(1 for p in precip if p >= 0.01)}", flush=True)
+            return daily, key
+        print(f"[lost-days] {key} returned nothing usable, trying next",
+              flush=True)
+    return None, None
 
 
 _LOST_DAY_CSS = """
@@ -24435,6 +24476,14 @@ def _lost_days_render(business, address, met_name, r) -> str:
                 f'to {esc(_LOST_DAY_MONTH.get(str(months[-1]["month"])[5:7], ""))} '
                 f'{esc(str(months[-1]["month"])[:4])}')
 
+    # Name the dataset that actually answered. Saying "ERA5" when the
+    # numbers came from the 2 km model would be a quiet lie in a
+    # document whose whole value is that it shows its working.
+    source_label = {
+        "hires": "a 2 km high-resolution weather model",
+        "era5": "the ERA5 reanalysis archive (25 km grid)",
+    }.get(r.get("source"), "archived weather observations")
+
     initials = "".join([p[0] for p in (met_name or "").split()[:2]]).upper() or "WV"
     area = ""
     if "," in (address or ""):
@@ -24497,8 +24546,8 @@ def _lost_days_render(business, address, met_name, r) -> str:
     {met_block}
   </div>
   <div class="foot">
-    <b>How this was measured.</b> Daily observed weather at these exact
-    coordinates, from the ERA5 reanalysis archive, covering {span}. A day
+    <b>How this was measured.</b> Daily weather at these exact
+    coordinates, from {source_label}, covering {span}. A day
     counts as lost for {esc(r.get('trade_label', '').lower())} when rain
     reached {th.get('rain_in')}&Prime;, the high stayed under
     {th.get('min_temp_f')}&deg;F, or sustained wind passed
@@ -24508,7 +24557,9 @@ def _lost_days_render(business, address, met_name, r) -> str:
     out-of-season months are excluded entirely.<br><br>
     {esc(r.get('trade_why', ''))} If any of those thresholds are wrong for how
     you actually run a crew, tell us and we will rerun it. We would
-    rather be corrected than impressive.
+    rather be corrected than impressive.<br><br>
+    Weather data by <a href="https://open-meteo.com" style="color:inherit">
+    Open-Meteo.com</a>.
   </div>
 </div></body></html>"""
 
@@ -24663,12 +24714,13 @@ def admin_lost_days_create():
                         "Could not find that address. Try adding the city and state."}), 400
 
     start, end = _lost_days_window(trade)
-    daily = _lost_days_fetch(geo["lat"], geo["lng"], start, end)
+    daily, source = _lost_days_fetch(geo["lat"], geo["lng"], start, end)
     if not daily or not (daily.get("time")):
         return jsonify({"ok": False, "error":
                         "The weather archive did not answer. Try again in a minute."}), 502
 
     r = lost_days_compute(daily, trade)
+    r["source"] = source
     if r["in_season_days"] < 30:
         return jsonify({"ok": False, "error":
                         "The archive returned too little data to be worth sending."}), 502
@@ -24708,6 +24760,8 @@ def admin_lost_days_create():
                     "surprise_days": r["surprise_days"],
                     "lost_pct": r["lost_pct"],
                     "in_season_days": r["in_season_days"],
+                    "causes": r["causes"],
+                    "source": source,
                     "season": f"{start} to {end}"})
 
 
@@ -24781,6 +24835,7 @@ input:focus,select:focus{outline:0;border-color:rgba(30,107,255,.75)}
   border-radius:11px;padding:17px}
 .nums{font-size:14.5px;margin-bottom:11px;color:#E8EEF7;line-height:1.6}
 .nums b{color:#E8804A;font-size:20px}
+.nums .brk{font-size:12.5px;color:#7D93B2}
 .box input{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px}
 .box label{margin-bottom:5px}
 textarea{width:100%;background:rgba(0,0,0,.3);color:#E8EEF7;
@@ -24904,7 +24959,11 @@ _LOST_DAY_ADMIN_SCRIPT = """<script>
        say('good','Built. '+j.lost_days+' lost days, '+j.surprise_days+' of them surprises.');
        $('ld-out').innerHTML='<div class=box><div class=nums><b>'+j.surprise_days
          +'</b> surprise days, out of '+j.lost_days+' lost, across '+j.in_season_days
-         +' days in season. Window read: '+esc(j.season)+'.</div>'
+         +' days in season. Window read: '+esc(j.season)+'.<br>'
+         +'<span class=brk>'+(j.causes
+             ? ('rain '+j.causes.rain+' \u00b7 cold '+j.causes.cold
+                +' \u00b7 wind '+j.causes.wind+' \u00b7 still wet '+j.causes.wet) : '')
+         +' \u00b7 source: '+esc(j.source||'?')+'</span></div>'
          +'<label for=ld-subj>Subject</label>'
          +'<input id=ld-subj readonly value="'+esc(j.email_subject)+'">'
          +'<label for=ld-body style="margin-top:11px">Email. No link, '
@@ -49127,7 +49186,17 @@ def _winter_watch_pass() -> int:
     (Michael, Sep 2026). Stages: 3-7 days = a system is showing up,
     1-2 days = amounts. Ice at any measurable amount. The first
     measurable snow of the season always sends, because nobody has
-    recalibrated their driving yet."""
+    recalibrated their driving yet.
+
+    Dec 14, 2026: internal rows used to be excluded here. They were not
+    excluded from the NWS warning relay, so a watcher row got tornado and
+    winter storm warnings but never a snow heads-up. Both the watcher
+    endpoint and the admin button promise in writing that an internal row
+    "still gets every warning, it just stops counting as a customer", and
+    this query was the one place that broke it. Michael found it the hard
+    way: snow in Lebanon, no text. Internal rows are excluded from
+    headcounts, billing reminders and mailing lists, which is what the
+    flag is actually for. They are not excluded from weather."""
     now_ms = int(time.time() * 1000)
     try:
         tz_local = ZoneInfo("America/Indiana/Indianapolis")
@@ -49148,7 +49217,6 @@ def _winter_watch_pass() -> int:
                          LEFT JOIN winter_watch_state w ON w.sentry_id = s.id
                         WHERE s.status = 'active'
                           AND COALESCE(s.pack_allseason, FALSE) = TRUE
-                          AND COALESCE(s.is_internal, FALSE) = FALSE
                           AND s.lat IS NOT NULL AND s.lng IS NOT NULL
                           AND (s.group_id IS NULL OR s.group_id = s.id)""")
                 rows = cur.fetchall() or []
@@ -49156,14 +49224,26 @@ def _winter_watch_pass() -> int:
         print(f"[winter-watch] query failed: {e!r}", flush=True)
         return 0
 
+    # Dec 14, 2026: this pass used to print only when it SENT something,
+    # so "working perfectly, nothing to say" and "broken, saying nothing"
+    # looked identical in the logs. Two to four inches fell on Lebanon,
+    # the first of the season, and there was no way to tell from the logs
+    # whether the pass had skipped the row, failed the grid fetch, or
+    # never run. Every outcome is now accounted for.
+    print(f"[winter-watch] pass start, {len(rows)} eligible row(s)", flush=True)
+    skipped = {"no_grid": 0, "no_totals": 0, "below_threshold": 0,
+               "no_change": 0, "held_24h": 0, "error": 0}
+
     sent = 0
     for r in rows:
         try:
             grid = _nws_grid_url(r["lat"], r["lng"], r.get("grid_url"))
             if not grid:
+                skipped["no_grid"] += 1
                 continue
             totals = _nws_winter_totals(grid, r.get("tz_name"))
             if not totals:
+                skipped["no_totals"] += 1
                 continue
             try:
                 tz = ZoneInfo(r.get("tz_name") or "America/Chicago")
@@ -49184,6 +49264,9 @@ def _winter_watch_pass() -> int:
                 if (v["snow"] + v["ice"] * 40) > (best["snow"] + best["ice"] * 40):
                     best_day, best = day, v
             snow, ice = round(best.get("snow", 0), 2), round(best.get("ice", 0), 2)
+            if snow or ice:
+                print(f"[winter-watch] id={r['id']} best={best_day} "
+                      f"snow={snow} ice={ice}", flush=True)
             lead = ((datetime.strptime(best_day, "%Y-%m-%d").date() - today).days
                     if best_day else 99)
 
@@ -49212,6 +49295,7 @@ def _winter_watch_pass() -> int:
                             f"an inch for {where}. We are still watching it.")
                     best_day, snow, ice, stage = None, 0, 0, 0
                 else:
+                    skipped["below_threshold"] += 1
                     continue
             elif first_snow:
                 body = (f"WeatherValet Stormline: first snow of the season for "
@@ -49248,10 +49332,12 @@ def _winter_watch_pass() -> int:
             if same_storm and stage and stage == told_stage:
                 moved = max(abs(snow - told_snow), abs(ice - told_ice) * 40)
                 if moved < max(2.0, told_snow * 0.5):
+                    skipped["no_change"] += 1
                     continue
             # One revision per day; the close-in update is never held back.
             if (r.get("last_sent_at") and stage != 3
                     and now_ms - int(r["last_sent_at"]) < 24 * 3600 * 1000):
+                skipped["held_24h"] += 1
                 continue
 
             if r.get("phone"):
@@ -49283,9 +49369,10 @@ def _winter_watch_pass() -> int:
             print(f"[winter-watch] sent id={r['id']} day={best_day} "
                   f"snow={snow} ice={ice} stage={stage}", flush=True)
         except Exception as e:
+            skipped["error"] += 1
             print(f"[winter-watch] id={r.get('id')} failed: {e!r}", flush=True)
-    if sent:
-        print(f"[winter-watch] {sent} message(s)", flush=True)
+    print(f"[winter-watch] pass done: sent={sent} "
+          + " ".join(f"{k}={v}" for k, v in skipped.items() if v), flush=True)
     return sent
 
 
@@ -50144,9 +50231,17 @@ _SENTRY_EVENTS = ("Tornado Warning", "Severe Thunderstorm Warning", "Flash Flood
 # All-Season pack (Aug 18, 2026). Deliberately warnings plus the two frost
 # headlines gardeners actually act on. Advisories that fire dozens of times a
 # season were left out: a pack that cries wolf gets the whole service muted.
+#
+# Dec 14, 2026: Winter Weather Advisory added (Michael). The August rule was
+# aimed at advisories as a category, and there are about a hundred trivial
+# ones. This one is not trivial: it means the roads are bad, which is the
+# whole reason somebody buys winter coverage. Carrying Frost Advisory, which
+# means cover your tomatoes, while dropping this was indefensible to a
+# subscriber who just drove through it. In central Indiana it fires roughly
+# ten to fifteen times a winter, not dozens.
 _SENTRY_PACK_EVENTS = (
     "Winter Storm Warning", "Ice Storm Warning", "Blizzard Warning",
-    "Snow Squall Warning",
+    "Snow Squall Warning", "Winter Weather Advisory",
     "Freeze Warning", "Hard Freeze Warning", "Frost Advisory",
     "Extreme Heat Warning", "Excessive Heat Warning", "High Wind Warning",
 )
@@ -50218,6 +50313,8 @@ _SENTRY_SAFETY = {
     "Freeze Warning": "Temperatures will be low enough to kill tender plants and freeze exposed pipes.",
     "Hard Freeze Warning": "A hard freeze kills unprotected plants and can burst exposed pipes and spigots.",
     "Frost Advisory": "Frost is likely tonight and will damage tender plants.",
+    "Winter Weather Advisory": "Snow or ice at this level makes roads slick, "
+                               "especially bridges and ramps.",
     "Extreme Heat Warning": "Heat at this level causes heat illness, especially for older people and anyone working outdoors.",
     "Excessive Heat Warning": "Heat at this level causes heat illness, especially for older people and anyone working outdoors.",
     "High Wind Warning": "Winds this strong move unsecured objects and can bring down limbs and power lines.",
