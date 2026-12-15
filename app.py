@@ -221,7 +221,7 @@ ROSIE_MISSED_BRIEF_ALERTS_ENABLED = (
 
 # Backend build identity (July 2026). Bumped with every shipped app.py so
 # the Command Center's version light can prove what's actually deployed.
-BACKEND_BUILD = "0702-343"
+BACKEND_BUILD = "0702-351"
 
 # Resend key as a module-level name (July 24, 2026). Two email senders,
 # team invites and Crew welcome emails, referenced this bare name but it
@@ -3063,6 +3063,49 @@ ALTER TABLE sentry_subscribers ADD COLUMN IF NOT EXISTS zone_checked_at BIGINT;
 -- being billed, every send burned a failed API call, and there was no
 -- way to see how many people had left. Cleared when they text START.
 ALTER TABLE sentry_subscribers ADD COLUMN IF NOT EXISTS sms_opted_out_at BIGINT;
+
+-- Dec 15, 2026. What a fundraiser is actually FOR.
+--
+-- "Support Lebanon Middle School" is abstract and sells nothing. "Help
+-- send the eighth grade band to state" is a thing a neighbour will pay
+-- $60 for. The organisation writes these themselves from their own
+-- portal, so nobody is waiting on us to publish their story.
+--
+-- The amount raised is never stored: it is summed from school_credits
+-- whenever the page is drawn, so it cannot drift from the money and
+-- nobody has to remember to update it.
+ALTER TABLE schools ADD COLUMN IF NOT EXISTS cause TEXT;
+ALTER TABLE schools ADD COLUMN IF NOT EXISTS goal_cents INTEGER;
+ALTER TABLE schools ADD COLUMN IF NOT EXISTS organizer_note TEXT;
+ALTER TABLE schools ADD COLUMN IF NOT EXISTS organizer_name TEXT;
+ALTER TABLE schools ADD COLUMN IF NOT EXISTS campaign_ends_at BIGINT;
+
+-- Dec 15, 2026. Applications to run a fundraiser.
+--
+-- This used to be an email to Michael and nothing else, so a group that
+-- applied existed only in his inbox and he retyped them by hand. Now the
+-- application is a row, it carries the campaign the group wrote for
+-- itself, and approving it creates the school with its link, its access
+-- code and its page already filled in.
+CREATE TABLE IF NOT EXISTS school_applications (
+    id            SERIAL PRIMARY KEY,
+    org_name      TEXT NOT NULL,
+    contact_name  TEXT NOT NULL,
+    role          TEXT,
+    email         TEXT NOT NULL,
+    phone         TEXT,
+    cause         TEXT,
+    goal_cents    INTEGER,
+    ends_at       BIGINT,
+    note          TEXT,
+    status        TEXT NOT NULL DEFAULT 'new',   -- new | approved | declined
+    school_id     INTEGER REFERENCES schools(id) ON DELETE SET NULL,
+    created_at    BIGINT NOT NULL,
+    decided_at    BIGINT,
+    decided_by    TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_school_apps_status
+    ON school_applications(status, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_lost_day_created
     ON lost_day_reports(created_at DESC);
 
@@ -15774,6 +15817,27 @@ SENTRY_PRICE_CENTS = 1200          # $1 a month
 SENTRY_EXTRA_ADDRESS_CENTS = 1200  # $1 a month each, same as the first
 SENTRY_ALLSEASON_CENTS = 1200      # $1 a month; winter + frost/freeze + heat/wind
 SENTRY_DAILY_CENTS = 2400          # $2 a month; the only one that had a margin problem
+
+# ── WeatherValet Stormline Complete (Dec 15, 2026) ──
+# One price, everything on, up to three addresses. Sold only through
+# school fundraisers, and deliberately NOT a change to the menu above:
+# the a-la-carte prices went up weeks ago and moving them again would
+# look unstable, and every existing subscriber would have to be dealt
+# with. A separate product touches none of them.
+#
+# $60 a year works out to $5 a month, which is the number that goes on
+# the flyer. The school keeps 25%, which is $15 a year per subscriber.
+# A hundred subscribers is $1,500 to them and about $3,500 to us after
+# the texting costs.
+#
+# Annual is the default because a fundraiser is one transaction: the
+# school is paid at once rather than in monthly dribbles, and nobody
+# spends the spring watching subscribers cancel. Monthly exists only so
+# a volunteer at a table never has to lose a sale over $60 up front. It
+# is not advertised anywhere.
+SENTRY_COMPLETE_YEAR_CENTS = 6000    # $60 a year, the $5/month number
+SENTRY_COMPLETE_MONTH_CENTS = 500    # $5 a month, unadvertised fallback
+SENTRY_COMPLETE_MAX_ADDRESSES = 3
 WATCH_CENTS = 4900                 # WeatherValet Watch, per event day
 WATCH_TERMS_VERSION = "watch-2026-08-18"
 
@@ -20742,6 +20806,7 @@ _ADMIN_TABS = [("support", "Support", "/portal/admin"),
                ("find", "Find", "/portal/admin/find"),
                ("employees", "Employees", "/portal/admin/employees"),
                ("lostdays", "Lost Days", "/portal/admin/lostdays"),
+               ("fundraisers", "Fundraisers", "/portal/admin/fundraisers"),
                ("totals", "Totals", "/portal/admin/totals")]
 
 
@@ -26088,9 +26153,34 @@ def overlay_crew_reports():
     return jsonify({"ok": True, "reports": out})
 
 
+def _school_slug_from(name: str, taken=None) -> str:
+    """A link a group can read down the phone.
+
+    Letters, numbers and single hyphens only. Numbered if the obvious
+    slug is already in use, because two "band boosters" in different
+    towns is not unlikely.
+    """
+    base = re.sub(r"[^a-z0-9]+", "-", (name or "").strip().lower()).strip("-")
+    base = re.sub(r"-{2,}", "-", base)[:40].strip("-") or "fundraiser"
+    taken = set(taken or [])
+    if base not in taken:
+        return base
+    for n in range(2, 60):
+        cand = f"{base}-{n}"
+        if cand not in taken:
+            return cand
+    return f"{base}-{int(time.time())}"
+
+
 @app.post("/api/v1/schools/interest")
 def schools_interest():
-    """A parent group asking to run the fundraiser (Sep 12, 2026)."""
+    """A group asking to run the fundraiser.
+
+    Sep 12, 2026: this emailed Michael and nothing else, so an
+    application lived only in his inbox. Dec 15, 2026: it is a row now,
+    and it carries the campaign the group wrote for itself, so approving
+    it produces a finished page rather than a blank one.
+    """
     data = request.get_json(silent=True) or {}
     name = (data.get("name") or "").strip()[:120]
     school = (data.get("school") or "").strip()[:160]
@@ -26098,20 +26188,253 @@ def schools_interest():
     email = (data.get("email") or "").strip()[:200]
     phone = (data.get("phone") or "").strip()[:40]
     note = (data.get("note") or "").strip()[:1200]
+    cause = (data.get("cause") or "").strip()[:160]
+    try:
+        goal = int(float(data.get("goal") or 0) * 100)
+    except Exception:
+        goal = 0
+    if goal < 0 or goal > 100_000_00:
+        goal = 0
+    ends_ms = None
+    ends = (data.get("ends") or "").strip()[:10]
+    if ends:
+        try:
+            d = datetime.strptime(ends, "%Y-%m-%d").replace(
+                tzinfo=ZoneInfo("America/Indiana/Indianapolis"))
+            ends_ms = int(d.timestamp() * 1000)
+        except Exception:
+            ends_ms = None
+
     if not name or not school or not email:
         return jsonify({"ok": False, "error": "name-school-email-required"}), 400
-    lines = [f"Name: {name}", f"School or group: {school}", f"Role: {role}",
-             f"Email: {email}", f"Phone: {phone}", "", note]
-    text = "\n".join(lines)
-    html = "<p>" + "<br>".join(_html_escape(x) for x in lines) + "</p>"
+
+    now_ms = int(time.time() * 1000)
+    app_id = None
+    try:
+        with db() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """INSERT INTO school_applications
+                         (org_name, contact_name, role, email, phone, cause,
+                          goal_cents, ends_at, note, created_at)
+                       VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                       RETURNING id""",
+                    (school, name, role or None, email, phone or None,
+                     cause or None, goal or None, ends_ms, note or None, now_ms))
+                app_id = (cur.fetchone() or {}).get("id")
+    except Exception as e:
+        print(f"[schools] application save failed: {e!r}", flush=True)
+
+    lines = [f"Group: {school}", f"Contact: {name} ({role})",
+             f"Email: {email}", f"Phone: {phone}", "",
+             f"Raising for: {cause or '(not said)'}",
+             f"Goal: {('$%.0f' % (goal / 100)) if goal else '(none)'}",
+             f"Ends: {ends or '(none)'}", "", note]
+    html = ("<p>" + "<br>".join(_html_escape(x) for x in lines) + "</p>"
+            + f"<p>Approve at <b>/portal/admin/fundraisers</b>"
+            + (f" (application #{app_id})" if app_id else "") + "</p>")
     try:
         _send_brief_email("michael@weathervalet.com",
-                          f"PTO interest: {school}", html, html=True)
+                          f"Fundraiser application: {school}", html, html=True)
     except Exception as e:
         print(f"[schools] interest email failed: {e!r}", flush=True)
-    print(f"[schools] interest from {school} ({email})", flush=True)
+    print(f"[schools] application #{app_id} from {school} ({email})", flush=True)
     return jsonify({"ok": True})
 
+
+@app.post("/api/v1/schools/campaign")
+def schools_save_campaign():
+    """The organisation writes its own fundraiser story.
+
+    Michael creates the school; they say what the money is for. Nobody
+    waits on anybody. The amount raised is never accepted from here: it
+    is summed from the credit ledger when the page is drawn, so it cannot
+    be overstated. Dec 15, 2026.
+    """
+    data = request.get_json(silent=True) or {}
+    school_id = _school_from_token((data.get("token") or "").strip())
+    if not school_id:
+        return jsonify({"ok": False, "error": "not-authenticated"}), 401
+
+    cause = (data.get("cause") or "").strip()[:160]
+    note = (data.get("note") or "").strip()[:400]
+    who = (data.get("who") or "").strip()[:80]
+    try:
+        goal = int(float(data.get("goal") or 0) * 100)
+    except Exception:
+        goal = 0
+    if goal < 0 or goal > 100_000_00:
+        return jsonify({"ok": False,
+                        "error": "Give a goal between $0 and $100,000."}), 400
+
+    ends_ms = None
+    ends = (data.get("ends") or "").strip()[:10]
+    if ends:
+        try:
+            tz = ZoneInfo("America/Indiana/Indianapolis")
+            d = datetime.strptime(ends, "%Y-%m-%d").replace(tzinfo=tz)
+            ends_ms = int(d.timestamp() * 1000)
+        except Exception:
+            return jsonify({"ok": False,
+                            "error": "Use a date like 2027-04-30, or leave it blank."}), 400
+
+    try:
+        with db() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """UPDATE schools
+                          SET cause = %s, goal_cents = %s, organizer_note = %s,
+                              organizer_name = %s, campaign_ends_at = %s
+                        WHERE id = %s""",
+                    (cause or None, goal or None, note or None,
+                     who or None, ends_ms, school_id))
+    except Exception as e:
+        print(f"[schools] campaign save failed id={school_id}: {e!r}", flush=True)
+        return jsonify({"ok": False, "error": "Could not save that."}), 500
+    print(f"[schools] campaign saved id={school_id} cause={cause[:40]!r} "
+          f"goal={goal}", flush=True)
+    return jsonify({"ok": True})
+
+@app.get("/api/v1/admin/fundraisers")
+@require_role("admin")
+def admin_fundraisers_list():
+    """Applications waiting, and the ones already live."""
+    try:
+        with db() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """SELECT a.*, s.slug AS school_slug
+                         FROM school_applications a
+                         LEFT JOIN schools s ON s.id = a.school_id
+                        ORDER BY (a.status = 'new') DESC, a.created_at DESC
+                        LIMIT 100""")
+                rows = [dict(r) for r in (cur.fetchall() or [])]
+    except Exception as e:
+        print(f"[fundraisers] list failed: {e!r}", flush=True)
+        return jsonify({"ok": False, "error": "Could not load those."}), 500
+    base = _auth_link_base()
+    for r in rows:
+        r["goal"] = round((r.get("goal_cents") or 0) / 100.0, 2)
+        r["url"] = f"{base}/fund/{r['school_slug']}" if r.get("school_slug") else None
+        r["ends"] = (datetime.fromtimestamp(
+            int(r["ends_at"]) / 1000,
+            tz=ZoneInfo("America/Indiana/Indianapolis")).strftime("%Y-%m-%d")
+            if r.get("ends_at") else "")
+    return jsonify({"ok": True, "applications": rows})
+
+
+@app.post("/api/v1/admin/fundraisers/approve")
+@require_role("admin")
+def admin_fundraisers_approve():
+    """Turn an application into a live fundraiser.
+
+    Creates the school, mints a link and an access code, and copies the
+    campaign the group already wrote, so the page is finished the moment
+    it exists rather than blank until somebody fills it in.
+    """
+    user = _get_current_user()
+    data = request.get_json(silent=True) or {}
+    try:
+        app_id = int(data.get("id") or 0)
+    except Exception:
+        app_id = 0
+    if not app_id:
+        return jsonify({"ok": False, "error": "Which application?"}), 400
+
+    want_slug = (data.get("slug") or "").strip().lower()[:40]
+    now_ms = int(time.time() * 1000)
+    try:
+        with db() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT * FROM school_applications WHERE id = %s",
+                            (app_id,))
+                a = cur.fetchone()
+                if not a:
+                    return jsonify({"ok": False, "error": "No such application."}), 404
+                if a.get("status") == "approved" and a.get("school_id"):
+                    return jsonify({"ok": False,
+                                    "error": "That one is already live."}), 400
+
+                cur.execute("SELECT slug FROM schools")
+                taken = {r["slug"] for r in (cur.fetchall() or []) if r.get("slug")}
+                slug = (_school_slug_from(want_slug, taken) if want_slug
+                        else _school_slug_from(a["org_name"], taken))
+                # Six digits, spoken down a phone to a volunteer.
+                pin = f"{secrets.randbelow(900000) + 100000}"
+
+                cur.execute(
+                    """INSERT INTO schools
+                         (name, slug, contact_name, contact_email, contact_phone,
+                          admin_pin, is_active, created_at, cause, goal_cents,
+                          campaign_ends_at, organizer_name)
+                       VALUES (%s,%s,%s,%s,%s,%s,TRUE,%s,%s,%s,%s,%s)
+                       RETURNING id""",
+                    (a["org_name"], slug, a.get("contact_name"), a.get("email"),
+                     a.get("phone"), pin, now_ms, a.get("cause"),
+                     a.get("goal_cents"), a.get("ends_at"),
+                     (f"{a.get('contact_name')}, {a.get('role')}"
+                      if a.get("role") else a.get("contact_name"))))
+                school_id = (cur.fetchone() or {}).get("id")
+
+                cur.execute(
+                    """UPDATE school_applications
+                          SET status = 'approved', school_id = %s,
+                              decided_at = %s, decided_by = %s
+                        WHERE id = %s""",
+                    (school_id, now_ms, (user or {}).get("email"), app_id))
+    except Exception as e:
+        print(f"[fundraisers] approve failed id={app_id}: {e!r}", flush=True)
+        return jsonify({"ok": False, "error": "Could not set that up."}), 500
+
+    base = _auth_link_base()
+    url = f"{base}/fund/{slug}"
+    html = (f"<p>Your fundraiser is live.</p>"
+            f"<p><b>Your link:</b> <a href=\"{url}\">{url}</a><br>"
+            f"Share that anywhere. Every subscription through it credits "
+            f"{_html_escape(a['org_name'])} automatically.</p>"
+            f"<p><b>Your access code:</b> {pin}<br>"
+            f"Sign in at {base}/school/admin to see what you have earned, "
+            f"and to change what your page says.</p>"
+            f"<p>A quarter of every payment is yours, for as long as each "
+            f"subscriber stays.</p>")
+    try:
+        _send_brief_email(a["email"],
+                          f"Your WeatherValet fundraiser is live", html, html=True)
+    except Exception as e:
+        print(f"[fundraisers] welcome email failed: {e!r}", flush=True)
+
+    print(f"[fundraisers] approved #{app_id} -> {slug} by "
+          f"{(user or {}).get('email')}", flush=True)
+    return jsonify({"ok": True, "slug": slug, "url": url, "pin": pin,
+                    "school_id": school_id})
+
+
+@app.post("/api/v1/admin/fundraisers/decline")
+@require_role("admin")
+def admin_fundraisers_decline():
+    """Set an application aside. Sends nothing; Michael writes to them
+    himself if he wants to, because a form letter declining a PTO is
+    worse than silence."""
+    user = _get_current_user()
+    data = request.get_json(silent=True) or {}
+    try:
+        app_id = int(data.get("id") or 0)
+    except Exception:
+        app_id = 0
+    if not app_id:
+        return jsonify({"ok": False, "error": "Which application?"}), 400
+    try:
+        with db() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """UPDATE school_applications
+                          SET status = 'declined', decided_at = %s, decided_by = %s
+                        WHERE id = %s AND status = 'new'""",
+                    (int(time.time() * 1000), (user or {}).get("email"), app_id))
+    except Exception as e:
+        print(f"[fundraisers] decline failed: {e!r}", flush=True)
+        return jsonify({"ok": False, "error": "Could not do that."}), 500
+    return jsonify({"ok": True})
 
 @app.get("/api/v1/schools")
 def schools_list_public():
@@ -26183,7 +26506,10 @@ def schools_dashboard():
         return jsonify({"ok": False, "error": "not-authenticated"}), 401
     with db() as conn:
         with conn.cursor() as cur:
-            cur.execute("SELECT name FROM schools WHERE id = %s", (school_id,))
+            cur.execute(
+                """SELECT name, slug, cause, goal_cents, organizer_note,
+                          organizer_name, campaign_ends_at
+                     FROM schools WHERE id = %s""", (school_id,))
             sch = cur.fetchone()
             cur.execute(
                 """SELECT COUNT(*) AS n,
@@ -26223,6 +26549,17 @@ def schools_dashboard():
     return jsonify({
         "ok": True,
         "school": (sch or {}).get("name", ""),
+        "slug": (sch or {}).get("slug", ""),
+        "campaign": {
+            "cause": (sch or {}).get("cause") or "",
+            "goal": round(((sch or {}).get("goal_cents") or 0) / 100.0, 2) or "",
+            "note": (sch or {}).get("organizer_note") or "",
+            "who": (sch or {}).get("organizer_name") or "",
+            "ends": (datetime.fromtimestamp(
+                int((sch or {}).get("campaign_ends_at")) / 1000,
+                tz=ZoneInfo("America/Indiana/Indianapolis")).strftime("%Y-%m-%d")
+                if (sch or {}).get("campaign_ends_at") else ""),
+        },
         "signups": tot.get("n", 0),
         "earned_cents": tot.get("earned", 0),
         "gross_cents": tot.get("gross", 0),
@@ -28596,6 +28933,7 @@ __WV_FOOTER__"""
 
 _SCHOOL_ADMIN_SCRIPT = """<script>
 (function(){
+var TOKEN='';
 var sel=document.getElementById('a-school');
 fetch('/api/v1/schools').then(function(r){return r.json();}).then(function(d){
   (d.schools||[]).forEach(function(s){
@@ -28635,15 +28973,102 @@ function show(d){
   h+='<div class=box><b style="color:#fff">Recent supporters</b>'
     +((d.recent||[]).length
       ? '<table class=d><tr><th>Date</th><th>Supporter</th><th>Type</th><th>Your share</th></tr>'
-        +d.recent.map(function(r){
+        +d.recent.slice(0,12).map(function(r){
           return '<tr><td>'+when(r.occurred_at)+'</td><td>'+esc(r.subscriber_email)+'</td>'
             +'<td>'+esc(r.kind)+'</td><td>'+money(r.credit_cents)+'</td></tr>';
         }).join('')+'</table>'
+        +(d.recent.length>12
+          ? '<div style="color:#8FA6C6;font-size:13px;margin-top:9px">'
+            +'Showing the 12 most recent of '+d.signups+' payments.</div>'
+          : '')
       : '<div style="color:#8FA6C6;margin-top:6px">No subscriptions yet. '
         +'Share your school link and they will appear here.</div>')
     +'</div>';
+  // Their own link and their own story, above the numbers: this is the
+  // part that changes how much money arrives. Dec 15, 2026.
+  var link = window.location.origin + '/fund/' + (d.slug||'');
+  var c = d.campaign || {};
+  h = '<div class=box><b style="color:#fff">Your fundraiser link</b>'
+    + '<div style="margin:8px 0 4px"><input id=c-link readonly value="'
+    + esc(link) + '" style="width:100%;background:rgba(0,0,0,.3);color:#E8EEF7;'
+    + 'border:1px solid rgba(30,107,255,.3);border-radius:8px;padding:10px;'
+    + 'font-family:ui-monospace,Menlo,monospace;font-size:13px"></div>'
+    + '<button id=c-copy style="background:rgba(255,255,255,.08);'
+    + 'border:1px solid rgba(30,107,255,.4);color:#C3D2E6;border-radius:8px;'
+    + 'padding:8px 14px;font-size:13.5px;cursor:pointer;font-family:inherit">'
+    + 'Copy link</button>'
+    + '<div style="color:#8FA6C6;font-size:13px;margin-top:9px">Every sale '
+    + 'through this link is credited to you automatically.</div></div>'
+
+    + '<div class=box><b style="color:#fff">What this fundraiser pays for</b>'
+    + '<div style="color:#8FA6C6;font-size:13.5px;margin:6px 0 12px">This '
+    + 'appears on your page. "Send the eighth grade band to state" raises '
+    + 'more than "support our group".</div>'
+    + '<label style="display:block;font-size:12.5px;color:#8FA6C4;margin:10px 0 5px">'
+    + 'One sentence on what the money is for</label>'
+    + '<input id=c-cause maxlength=160 value="' + esc(c.cause||'') + '" '
+    + 'placeholder="Send the eighth grade band to state in April." '
+    + 'style="width:100%;background:rgba(0,0,0,.3);color:#E8EEF7;'
+    + 'border:1px solid rgba(30,107,255,.3);border-radius:8px;padding:10px;font-size:15px">'
+    + '<div style="display:flex;gap:12px">'
+    + '<div style="flex:1"><label style="display:block;font-size:12.5px;color:#8FA6C4;margin:10px 0 5px">'
+    + 'Goal in dollars (optional)</label>'
+    + '<input id=c-goal type=number min=0 value="' + esc(c.goal||'') + '" placeholder="4000" '
+    + 'style="width:100%;background:rgba(0,0,0,.3);color:#E8EEF7;'
+    + 'border:1px solid rgba(30,107,255,.3);border-radius:8px;padding:10px;font-size:15px"></div>'
+    + '<div style="flex:1"><label style="display:block;font-size:12.5px;color:#8FA6C4;margin:10px 0 5px">'
+    + 'Ends on (optional)</label>'
+    + '<input id=c-ends type=date value="' + esc(c.ends||'') + '" '
+    + 'style="width:100%;background:rgba(0,0,0,.3);color:#E8EEF7;'
+    + 'border:1px solid rgba(30,107,255,.3);border-radius:8px;padding:10px;font-size:15px"></div>'
+    + '</div>'
+    + '<label style="display:block;font-size:12.5px;color:#8FA6C4;margin:10px 0 5px">'
+    + 'A line from you (optional)</label>'
+    + '<textarea id=c-note maxlength=400 rows=3 '
+    + 'placeholder="Why your group picked this fundraiser, in your own words." '
+    + 'style="width:100%;background:rgba(0,0,0,.3);color:#E8EEF7;'
+    + 'border:1px solid rgba(30,107,255,.3);border-radius:8px;padding:10px;'
+    + 'font-size:15px;font-family:inherit;line-height:1.5;resize:vertical">'
+    + esc(c.note||'') + '</textarea>'
+    + '<label style="display:block;font-size:12.5px;color:#8FA6C4;margin:10px 0 5px">'
+    + 'Signed (optional)</label>'
+    + '<input id=c-who maxlength=80 value="' + esc(c.who||'') + '" '
+    + 'placeholder="Dana Whitlock, Band Boosters" '
+    + 'style="width:100%;background:rgba(0,0,0,.3);color:#E8EEF7;'
+    + 'border:1px solid rgba(30,107,255,.3);border-radius:8px;padding:10px;font-size:15px">'
+    + '<div style="margin-top:14px"><button id=c-save style="background:#1E6BFF;'
+    + 'color:#fff;border:0;border-radius:9px;padding:11px 20px;font-size:14.5px;'
+    + 'font-weight:800;cursor:pointer;font-family:inherit">Save</button>'
+    + '<a href="' + esc(link) + '" target="_blank" rel="noopener" '
+    + 'style="color:#7EB6FF;margin-left:14px;font-size:13.5px">See your page</a>'
+    + '<span id=c-saved style="color:#8FE0AE;margin-left:12px;font-size:13.5px"></span>'
+    + '</div></div>' + h;
+
   document.getElementById('a-dash').innerHTML=h;
   document.getElementById('a-dash').style.display='block';
+
+  var cp=document.getElementById('c-copy');
+  if(cp){cp.addEventListener('click',function(){
+    var f=document.getElementById('c-link');f.select();f.setSelectionRange(0,99999);
+    try{document.execCommand('copy');cp.textContent='Copied'}catch(e){}})}
+  var sv=document.getElementById('c-save');
+  if(sv){sv.addEventListener('click',function(){
+    var out=document.getElementById('c-saved');
+    sv.disabled=true;out.style.color='#8FE0AE';out.textContent='Saving...';
+    fetch('/api/v1/schools/campaign',{method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({token:TOKEN,
+        cause:document.getElementById('c-cause').value,
+        goal:document.getElementById('c-goal').value,
+        ends:document.getElementById('c-ends').value,
+        note:document.getElementById('c-note').value,
+        who:document.getElementById('c-who').value})})
+     .then(function(r){return r.json()})
+     .then(function(j){sv.disabled=false;
+       if(j&&j.ok){out.textContent='Saved. Your page is updated.'}
+       else{out.style.color='#FF9A91';out.textContent=(j&&j.error)||'Could not save.'}})
+     .catch(function(){sv.disabled=false;out.style.color='#FF9A91';
+       out.textContent='Could not save.'})})}
 }
 document.getElementById('a-go').addEventListener('click',function(){
   var b=this, msg=document.getElementById('a-msg');
@@ -28657,6 +29082,7 @@ document.getElementById('a-go').addEventListener('click',function(){
    .then(function(d){
      b.disabled=false;
      if(!d.ok){ msg.textContent=d.message||'That code did not work.'; return; }
+     TOKEN=d.token;
      return fetch('/api/v1/schools/dashboard?token='+encodeURIComponent(d.token))
        .then(function(r2){return r2.json();})
        .then(function(dash){ if(dash.ok) show(dash); });
@@ -28670,7 +29096,7 @@ document.getElementById('a-go').addEventListener('click',function(){
 _PTO_PAGE = """<!doctype html><html lang=en><head><meta charset=utf-8>
 <meta name=viewport content="width=device-width,initial-scale=1">
 <title>A fundraiser families actually use &middot; WeatherValet</title>
-<meta name=description content="A year-round fundraiser for parent groups. No inventory, no order forms. Families protect an address they care about for $12 a year and 25 percent goes to your school, every year.">
+<meta name=description content="A year-round fundraiser for any group. No inventory, no order forms. Families protect up to three addresses they care about for $5 a month, and 25 percent comes back to your group, every year.">
 <style>
 __WV_TOKENS__
 :root{--accent:#1E6BFF}
@@ -28717,7 +29143,7 @@ __WV_HEADER__
 <div class=wrapP>
   <h1>A fundraiser your families<br>will actually use.</h1>
   <p class=lead>No catalogs. No cookie dough. No boxes in the gym. No money for
-  kids to carry. Families spend $12 once a year on something they keep, and $3
+  kids to carry. Families spend $60 once a year on something they keep, and $15
   of it goes to your group. Every year it renews, you earn again.</p>
 
   <div class=quote>Stormline watches an address, not you.</div>
@@ -28737,7 +29163,7 @@ __WV_HEADER__
     care about?</div>
     Mom's house. Your daughter's apartment at school. Dad's assisted living
     facility. The lake cabin. Your husband's shop. The kennel where the dog
-    stays while you are gone. At $12 a year, that stops being another
+    stays while you are gone. At $5 a month, that stops being another
     subscription and starts being a list.
   </div>
 
@@ -28784,14 +29210,14 @@ __WV_HEADER__
   <div class=card style="padding-bottom:14px">
     <table class=t>
       <tr><th>Subscriptions sold</th><th>Your group earns</th><th>And again next year</th></tr>
-      <tr><td>100</td><td class=n>$300</td><td class=n>$300</td></tr>
-      <tr><td>250</td><td class=n>$750</td><td class=n>$750</td></tr>
-      <tr><td>500</td><td class=n>$1,500</td><td class=n>$1,500</td></tr>
-      <tr><td>1,000</td><td class=n>$3,000</td><td class=n>$3,000</td></tr>
+      <tr><td>50</td><td class=n>$750</td><td class=n>$750</td></tr>
+      <tr><td>100</td><td class=n>$1,500</td><td class=n>$1,500</td></tr>
+      <tr><td>250</td><td class=n>$3,750</td><td class=n>$3,750</td></tr>
+      <tr><td>500</td><td class=n>$7,500</td><td class=n>$7,500</td></tr>
     </table>
-    <div class=fine>25% of every payment, for as long as each subscription stays
-    active. Families who add our all-season pack pay $24, and your share of those
-    is $6.</div>
+    <div class=fine>25% of every payment, for as long as each subscription
+    stays active. A cookie dough drive pays once. This one pays again every
+    year the family stays, and nobody has to deliver anything.</div>
   </div>
 
   <div class=kh>How it works</div>
@@ -28819,7 +29245,7 @@ __WV_HEADER__
     <b>Who can buy, just parents?</b>
     <p>Anyone. Grandparents, aunts and uncles, neighbors, alumni, local
     businesses. It is a link, so it travels.</p>
-    <b>Does the school have to approve it?</b>
+    <b>Does our school or district have to approve it?</b>
     <p>That is between your group and your district, and we would rather you ask
     first than explain later. We are glad to answer questions from an
     administrator directly.</p>
@@ -28839,10 +29265,18 @@ __WV_HEADER__
   <div class=kh>Start a conversation</div>
   <div class=form>
     <label for=p-name>Your name</label><input id=p-name autocomplete=name>
-    <label for=p-school>School or group</label><input id=p-school>
+    <label for=p-school>Group or organization</label><input id=p-school placeholder="Band Boosters, FFA chapter, PTO, booster club...">
     <label for=p-role>Your role</label><input id=p-role placeholder="President, treasurer, principal...">
     <label for=p-email>Email</label><input id=p-email type=email autocomplete=email>
     <label for=p-phone>Phone (optional)</label><input id=p-phone type=tel>
+    <label for=p-cause>What would the money pay for?</label>
+    <input id=p-cause maxlength=160 placeholder="Send the eighth grade band to state in April.">
+    <div style="color:#8FA6C6;font-size:13px;margin:-4px 0 4px">This goes on
+    your fundraiser page in your own words. Something specific raises more
+    than "support our group".</div>
+    <label for=p-goal>Goal in dollars (optional)</label>
+    <input id=p-goal type=number min=0 placeholder="4000">
+    <label for=p-ends>Ends on (optional)</label><input id=p-ends type=date>
     <label for=p-note>Anything you want us to know</label><textarea id=p-note></textarea>
     <button class=go id=p-go>Send</button>
     <div id=p-msg></div>
@@ -28868,7 +29302,7 @@ document.getElementById('p-go').addEventListener('click',function(){
     role:document.getElementById('p-role').value.trim(),
     email:document.getElementById('p-email').value.trim(),
     phone:document.getElementById('p-phone').value.trim(),
-    note:document.getElementById('p-note').value.trim()};
+    note:document.getElementById('p-note').value.trim(),cause:document.getElementById('p-cause').value.trim(),goal:document.getElementById('p-goal').value,ends:document.getElementById('p-ends').value};
   if(!body.name || !body.school || !body.email){
     msg.innerHTML='<span style="color:#FF8296">Name, school and email, please.</span>';
     return;
@@ -28978,7 +29412,449 @@ __WV_FOOTER__"""
     return wv_shell(page)
 
 
+_COMPLETE_PAGE = """<!doctype html><html lang=en><head><meta charset=utf-8>
+<meta name=viewport content="width=device-width,initial-scale=1">
+<title>__SCHOOL__ &middot; WeatherValet Stormline Complete</title>
+<meta name=description content="A real National Weather Service warning for your exact address, by text. $5 a month, and a quarter of it goes to __SCHOOL__.">
+<style>
+__WV_TOKENS__
+*{box-sizing:border-box}
+body{margin:0;background:#0A1422;color:#E8EEF7;
+  font:16px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif;
+  -webkit-font-smoothing:antialiased}
+.wrap{max-width:560px;margin:0 auto;padding:0 20px 64px}
+.badge{display:inline-block;background:rgba(30,107,255,.16);
+  border:1px solid rgba(30,107,255,.45);color:#8FC0FF;font-size:12.5px;
+  font-weight:700;letter-spacing:.06em;text-transform:uppercase;
+  padding:6px 13px;border-radius:999px;margin:30px 0 16px}
+h1{font-size:clamp(27px,6vw,36px);line-height:1.12;letter-spacing:-.025em;
+  margin:0 0 12px;color:#fff}
+.lede{font-size:17px;color:#B8C7DE;margin:0 0 26px}
+.lede b{color:#fff}
+.price{display:flex;align-items:baseline;gap:10px;margin:0 0 6px}
+.price .n{font-size:46px;font-weight:800;color:#fff;letter-spacing:-.03em}
+.price .u{font-size:16px;color:#8FA6C4}
+.price-note{font-size:14px;color:#8FA6C4;margin:0 0 26px}
+.price-note b{color:#8FE0AE}
+.card{background:linear-gradient(168deg,#16203A 0%,#0E1526 100%);
+  border:1px solid rgba(30,107,255,.3);border-radius:16px;padding:22px;
+  margin-bottom:22px}
+.card h2{font-size:13px;letter-spacing:.09em;text-transform:uppercase;
+  color:#7D93B2;margin:0 0 14px;font-weight:700}
+ul.gets{list-style:none;margin:0;padding:0}
+ul.gets li{padding:9px 0 9px 28px;position:relative;font-size:15.5px;
+  color:#D5E0EE;border-bottom:1px solid rgba(30,107,255,.14)}
+ul.gets li:last-child{border-bottom:0}
+ul.gets li:before{content:"";position:absolute;left:4px;top:15px;width:7px;
+  height:7px;border-radius:50%;background:#1E6BFF}
+ul.gets b{color:#fff}
+label{display:block;font-size:12.5px;color:#8FA6C4;margin:14px 0 5px}
+input{width:100%;background:rgba(0,0,0,.32);color:#E8EEF7;
+  border:1px solid rgba(30,107,255,.32);border-radius:10px;
+  padding:12px 13px;font-size:16px;font-family:inherit}
+input:focus{outline:0;border-color:rgba(30,107,255,.8)}
+.two{display:flex;gap:12px}.two>div{flex:1}
+.addrnote{font-size:13px;color:#7D93B2;margin:4px 0 0}
+.go{width:100%;margin-top:22px;background:#1E6BFF;color:#fff;border:0;
+  border-radius:11px;padding:16px;font-size:17px;font-weight:800;
+  cursor:pointer;font-family:inherit}
+.go:disabled{opacity:.55;cursor:default}
+.say{margin-top:13px;font-size:14.5px;min-height:20px;color:#B8C7DE}
+.say.bad{color:#FF9A91}
+.fine{font-size:12.5px;color:#6F84A1;line-height:1.6;margin-top:22px}
+.fine a{color:#7EB6FF}
+.monthly{margin-top:16px;font-size:13.5px;color:#7D93B2}
+.monthly a{color:#8FA6C4;text-decoration:underline;cursor:pointer}
+.cause{background:linear-gradient(168deg,rgba(20,78,46,.5) 0%,rgba(14,32,22,.6) 100%);
+  border:1px solid rgba(90,200,130,.3);border-radius:16px;padding:22px;
+  margin-bottom:22px}
+.cause h2{font-size:12.5px;letter-spacing:.09em;text-transform:uppercase;
+  color:#79B894;margin:0 0 10px;font-weight:700}
+.cause .what{font-size:19px;line-height:1.35;color:#fff;font-weight:700;
+  margin:0 0 14px}
+.bar{height:9px;border-radius:999px;background:rgba(255,255,255,.1);
+  overflow:hidden;margin:0 0 9px}
+.bar span{display:block;height:100%;background:#4ED08A;border-radius:999px}
+.raised{font-size:14.5px;color:#C7DCCF;margin:0}
+.raised b{color:#fff}
+.raised .goal{color:#79B894}
+.note{font-size:14.5px;line-height:1.6;color:#C7DCCF;margin:15px 0 0;
+  padding-top:14px;border-top:1px solid rgba(90,200,130,.22);font-style:italic}
+.note .who{display:block;font-style:normal;font-size:13px;color:#79B894;
+  margin-top:7px}
+.until{font-size:13px;color:#79B894;margin:9px 0 0}
+</style></head><body>
+<div class=wrap>
+  <div class=badge>Fundraiser for __SCHOOL__</div>
+  <h1>Weather warnings for your driveway, not three towns away.</h1>
+  <p class=lede>A text when a warning reaches you, and another when it has
+  passed. Nothing to open, nothing to check, and
+  <b>a quarter of what you pay goes to __SCHOOL__</b>.</p>
+
+  <div class=price><span class=n>$5</span><span class=u>a month</span></div>
+  <p class=price-note>Billed $60 for the year. <b>__SCHOOL__ keeps $15 of
+  it</b>, every year you stay subscribed.</p>
+
+__CAUSE_CARD__
+
+  <div class=card>
+    <h2>What you get</h2>
+    <ul class=gets>
+      <li><b>Every National Weather Service warning</b> for your address.
+        Tornado, severe storm, flood, winter storm, ice, blizzard, extreme
+        cold and heat, high wind, dense fog.</li>
+      <li><b>A text when it's over for you</b>, not when the clock runs
+        out. Most weather apps never tell you when it has passed.</li>
+      <li><b>Snow and ice, days ahead.</b> What the Weather Service expects
+        at your address, before the storm.</li>
+      <li><b>A morning forecast</b>, every day, at an hour you pick.</li>
+      <li><b>Up to three addresses.</b> Your house, the rental, your
+        mother's place in another state.</li>
+    </ul>
+  </div>
+
+  <div class=card>
+    <h2>Sign up</h2>
+    <div class=two>
+      <div><label for=c-name>Your name</label>
+        <input id=c-name type=text autocomplete=name></div>
+      <div><label for=c-phone>Mobile number</label>
+        <input id=c-phone type=tel autocomplete=tel placeholder="317-555-0134"></div>
+    </div>
+    <label for=c-email>Email</label>
+    <input id=c-email type=email autocomplete=email placeholder="you@example.com">
+
+    <label for=c-addr>Address to watch</label>
+    <input id=c-addr type=text placeholder="1205 W Main St, Lebanon, IN">
+    <label for=c-addr2>Second address (optional)</label>
+    <input id=c-addr2 type=text placeholder="Leave blank if you only need one">
+    <label for=c-addr3>Third address (optional)</label>
+    <input id=c-addr3 type=text placeholder="A parent's house, a rental, a job site">
+    <p class=addrnote>Street, city and state for each one, so we watch the
+    right place.</p>
+
+    <button class=go id=c-go>Subscribe for $60 a year</button>
+    <div id=c-say class=say></div>
+    <div class=monthly>Would you rather pay monthly?
+      <a id=c-monthly>Switch to $5 a month</a></div>
+  </div>
+
+  <p class=fine>Message and data rates may apply. Reply STOP to any message
+  and they stop immediately. Warnings come from the National Weather Service
+  and are relayed automatically; the daily forecast is an automated summary
+  and is not written by a meteorologist. Cancel any time from the link in
+  your welcome text.</p>
+</div>
+__WV_FOOTER__"""
+
+_COMPLETE_SCRIPT = """<script>
+(function(){
+  var $=function(id){return document.getElementById(id)};
+  var SCHOOL=__SCHOOL_JSON__;
+  var monthly=false;
+  function say(k,m){var n=$('c-say');n.className='say '+(k||'');n.textContent=m||''}
+
+  $('c-monthly').addEventListener('click',function(){
+    monthly=!monthly;
+    $('c-go').textContent = monthly
+      ? 'Subscribe for $5 a month'
+      : 'Subscribe for $60 a year';
+    this.textContent = monthly
+      ? 'Switch back to $60 for the year'
+      : 'Switch to $5 a month';
+  });
+
+  $('c-go').addEventListener('click',function(){
+    var btn=this;
+    var body={
+      complete:true, monthly:monthly, school:SCHOOL,
+      name:$('c-name').value.trim(), email:$('c-email').value.trim(),
+      phone:$('c-phone').value.trim(),
+      address:$('c-addr').value.trim(),
+      address2:$('c-addr2').value.trim(),
+      address3:$('c-addr3').value.trim()
+    };
+    if(!body.name){say('bad','Your name, please.');return}
+    if(!body.phone){say('bad','We need a mobile number to text the warnings to.');return}
+    if(!body.email){say('bad','An email, so we can send your receipt.');return}
+    if(body.address.length<8){say('bad','A full street address, with city and state.');return}
+    btn.disabled=true;btn.textContent='One moment\\u2026';say('','');
+    fetch('/api/v1/sentry/checkout',{method:'POST',
+      headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})
+     .then(function(r){return r.json()})
+     .then(function(j){
+       if(j&&j.ok&&j.url){window.location=j.url;return}
+       btn.disabled=false;
+       btn.textContent = monthly ? 'Subscribe for $5 a month'
+                                 : 'Subscribe for $60 a year';
+       say('bad',(j&&j.error)||'That did not go through. Try again.');
+     }).catch(function(){
+       btn.disabled=false;
+       btn.textContent = monthly ? 'Subscribe for $5 a month'
+                                 : 'Subscribe for $60 a year';
+       say('bad','That did not go through. Try again.');
+     });
+  });
+})();
+</script>"""
+
+
+def _complete_cause_card(sch, raised_cents: int) -> str:
+    """The organisation's own story, or nothing at all.
+
+    A half-filled card reads worse than no card, so this returns an empty
+    string until somebody has written what the money is for. The amount
+    raised is summed live from the credit ledger rather than stored, so
+    it can never drift from the money actually owed.
+    """
+    esc = _html_escape
+    cause = (sch.get("cause") or "").strip()
+    goal = int(sch.get("goal_cents") or 0)
+    note = (sch.get("organizer_note") or "").strip()
+    who = (sch.get("organizer_name") or "").strip()
+    ends = sch.get("campaign_ends_at")
+    if not cause and not goal and not note:
+        return ""
+
+    bits = ['<div class=cause><h2>What this pays for</h2>']
+    if cause:
+        bits.append(f'<p class=what>{esc(cause)}</p>')
+    if goal > 0:
+        pct = max(0, min(100, round(100.0 * raised_cents / goal)))
+        bits.append(f'<div class=bar><span style="width:{pct}%"></span></div>')
+        bits.append(f'<p class=raised><b>${raised_cents / 100:,.0f} raised</b> '
+                    f'<span class=goal>of ${goal / 100:,.0f}</span></p>')
+    elif raised_cents > 0:
+        bits.append(f'<p class=raised><b>${raised_cents / 100:,.0f} raised</b> '
+                    f'<span class=goal>so far</span></p>')
+    if ends:
+        try:
+            tz = ZoneInfo("America/Indiana/Indianapolis")
+            d = datetime.fromtimestamp(int(ends) / 1000, tz=tz)
+            days = (d.date() - datetime.now(tz).date()).days
+            if days > 1:
+                bits.append(f'<p class=until>{days} days left</p>')
+            elif days == 1:
+                bits.append('<p class=until>Last day tomorrow</p>')
+            elif days == 0:
+                bits.append('<p class=until>Last day</p>')
+        except Exception:
+            pass
+    # The signature stands on its own. A named person at the school
+    # running this is worth showing even before they have written
+    # anything, and the note they sent with their application is a
+    # message to us, not website copy, so it is never published here.
+    if note:
+        bits.append(f'<p class=note>{esc(note)}'
+                    + (f'<span class=who>{esc(who)}</span>' if who else "")
+                    + '</p>')
+    elif who:
+        bits.append(f'<p class=note style="font-style:normal">'
+                    f'<span class=who style="margin-top:0">Run by '
+                    f'{esc(who)}</span></p>')
+    bits.append('</div>')
+    return "".join(bits)
+
+
+@app.get("/f/<slug>")
+def complete_fundraiser_redirect(slug: str):
+    """The old short link. Kept so anything already printed or texted
+    still lands. Dec 15, 2026: "f" alone reads as an abbreviation for
+    something else entirely, so the real link is /fund/."""
+    return redirect(f"/fund/{slug}", code=301)
+
+
+@app.get("/fund/<slug>")
+def complete_fundraiser_page(slug: str):
+    """The link a school hands out. Every sale through it credits them.
+
+    Deliberately one product at one price with no options to weigh: the
+    person reading it is standing in a gym, or was sent it by a neighbour,
+    and a configurator loses that sale. Dec 15, 2026.
+
+    One template, every fundraiser. What differs between them is rows in
+    the schools table, which the organisation writes itself.
+    """
+    sch, raised = None, 0
+    try:
+        with db() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """SELECT id, name, slug, cause, goal_cents,
+                              organizer_note, organizer_name, campaign_ends_at
+                         FROM schools WHERE slug = %s AND is_active = TRUE""",
+                    ((slug or "").strip().lower()[:80],))
+                sch = cur.fetchone()
+                if sch:
+                    cur.execute(
+                        """SELECT COALESCE(SUM(credit_cents),0) AS c
+                             FROM school_credits WHERE school_id = %s""",
+                        (sch["id"],))
+                    raised = int((cur.fetchone() or {}).get("c") or 0)
+    except Exception as e:
+        print(f"[complete] school lookup failed: {e!r}", flush=True)
+        sch = None
+    if not sch:
+        return ("<h1>Fundraiser not found</h1><p>Check the link, or ask the "
+                "school for a fresh one.</p>"), 404
+    return wv_shell(
+        _COMPLETE_PAGE
+        .replace("__CAUSE_CARD__", _complete_cause_card(sch, raised))
+        .replace("__SCHOOL__", _html_escape(sch["name"]))
+        .replace("__WV_FOOTER__",
+                 _COMPLETE_SCRIPT.replace("__SCHOOL_JSON__",
+                                          json.dumps(sch["slug"]))
+                 + "\n__WV_FOOTER__"))
+
+_FUNDRAISER_ADMIN_PAGE = """<!doctype html><html lang=en><head><meta charset=utf-8>
+<meta name=viewport content="width=device-width,initial-scale=1">
+<title>Fundraisers - Command Center</title><meta name=robots content="noindex">
+<style>
+__WV_TOKENS__
+:root{--accent:#1E6BFF}
+__MET_CHROME__
+.wrapx{max-width:1000px;margin:0 auto;padding:30px 22px 80px}
+h1{font-size:clamp(24px,3.6vw,32px);font-weight:900;letter-spacing:-.03em;color:#fff;margin:0 0 4px}
+.sub{color:#B8C7DE;font-size:15.5px;margin:0 0 22px;line-height:1.6;max-width:640px}
+h2.sec{font-size:12.5px;letter-spacing:.09em;text-transform:uppercase;color:#7D93B2;
+  margin:28px 0 12px;font-weight:700}
+.app{border:1.5px solid rgba(30,107,255,.34);border-radius:14px;padding:18px;
+  margin-bottom:14px;background:linear-gradient(168deg,#18213A 0%,#0E1526 100%)}
+.app.live{border-color:rgba(90,200,130,.3)}
+.app .org{font-size:18px;font-weight:800;color:#fff;margin:0 0 3px}
+.app .who{font-size:13.5px;color:#8FA6C4;margin:0 0 12px}
+.app .cause{font-size:15px;color:#E8EEF7;margin:0 0 6px}
+.app .meta{font-size:13px;color:#7D93B2;margin:0 0 12px}
+.app .note{font-size:13.5px;color:#B8C7DE;font-style:italic;margin:0 0 12px;
+  padding-left:12px;border-left:2px solid rgba(30,107,255,.3)}
+.row{display:flex;gap:9px;align-items:center;flex-wrap:wrap}
+.row input{background:rgba(0,0,0,.3);color:#E8EEF7;border:1px solid rgba(30,107,255,.3);
+  border-radius:8px;padding:9px 11px;font-size:14px;font-family:ui-monospace,Menlo,monospace;
+  min-width:200px}
+button{border:0;border-radius:8px;padding:9px 16px;font-size:14px;font-weight:700;
+  cursor:pointer;font-family:inherit}
+.ok{background:#1E6BFF;color:#fff}
+.no{background:rgba(255,255,255,.07);color:#B8C7DE;border:1px solid rgba(255,255,255,.14)}
+.live-link{font-size:13.5px}
+.live-link a{color:#7EB6FF}
+.said{font-size:13.5px;color:#8FE0AE;margin-top:10px}
+.said.bad{color:#FF9A91}
+.empty{color:#7D93B2;font-size:14.5px}
+</style></head><body>
+__WV_HEADER__
+__ADMIN_NAV__
+<div class=wrapx>
+  <h1>Fundraisers</h1>
+  <p class=sub>Groups asking to run WeatherValet Stormline Complete. Approving
+  one creates their page, their link and their access code, and emails all three
+  to them. What they wrote about their cause goes straight onto the page.</p>
+  <div id=f-list>Loading&hellip;</div>
+</div>
+__WV_FOOTER__"""
+
+_FUNDRAISER_ADMIN_SCRIPT = """<script>
+(function(){
+  var $=function(id){return document.getElementById(id)};
+  function esc(s){var d=document.createElement('div');d.textContent=s==null?'':s;
+    return d.innerHTML}
+  function when(ms){if(!ms)return '';try{return new Date(Number(ms))
+    .toLocaleDateString(undefined,{month:'short',day:'numeric'})}catch(e){return ''}}
+
+  function card(a){
+    var live = a.status==='approved' && a.url;
+    var h='<div class="app'+(live?' live':'')+'" id=app-'+a.id+'>'
+      +'<p class=org>'+esc(a.org_name)+'</p>'
+      +'<p class=who>'+esc(a.contact_name)+(a.role?', '+esc(a.role):'')
+      +' &middot; '+esc(a.email)+(a.phone?' &middot; '+esc(a.phone):'')
+      +' &middot; applied '+esc(when(a.created_at))+'</p>';
+    if(a.cause) h+='<p class=cause>'+esc(a.cause)+'</p>';
+    var meta=[];
+    if(a.goal) meta.push('Goal $'+a.goal);
+    if(a.ends) meta.push('Ends '+esc(a.ends));
+    if(meta.length) h+='<p class=meta>'+meta.join(' &middot; ')+'</p>';
+    if(a.note) h+='<p class=note>'+esc(a.note)+'</p>';
+    if(live){
+      h+='<p class="live-link">Live at <a href="'+esc(a.url)+'" target="_blank" '
+        +'rel="noopener">'+esc(a.url)+'</a></p>';
+    } else if(a.status==='declined'){
+      h+='<p class=meta>Set aside.</p>';
+    } else {
+      h+='<div class=row><input id=slug-'+a.id+' placeholder="link name (optional)">'
+        +'<button class=ok onclick="FR.go('+a.id+')">Approve and set up</button>'
+        +'<button class=no onclick="FR.no('+a.id+')">Set aside</button></div>'
+        +'<div class=said id=said-'+a.id+'></div>';
+    }
+    return h+'</div>';
+  }
+
+  function load(){
+    fetch('/api/v1/admin/fundraisers',{credentials:'include'})
+     .then(function(r){return r.json()})
+     .then(function(j){
+       if(!j||!j.ok){$('f-list').textContent='Could not load those.';return}
+       var apps=j.applications||[];
+       if(!apps.length){$('f-list').innerHTML=
+         '<p class=empty>No applications yet. They arrive from the form on '
+         +'<a href="/fundraising" style="color:#7EB6FF">/fundraising</a>.</p>';return}
+       var waiting=apps.filter(function(a){return a.status==='new'});
+       var rest=apps.filter(function(a){return a.status!=='new'});
+       var h='';
+       h+='<h2 class=sec>Waiting on you ('+waiting.length+')</h2>';
+       h+= waiting.length ? waiting.map(card).join('')
+                          : '<p class=empty>Nothing waiting.</p>';
+       if(rest.length) h+='<h2 class=sec>Already decided</h2>'+rest.map(card).join('');
+       $('f-list').innerHTML=h;
+     }).catch(function(){$('f-list').textContent='Could not load those.'});
+  }
+
+  window.FR={
+    go:function(id){
+      var out=$('said-'+id); out.className='said'; out.textContent='Setting up...';
+      fetch('/api/v1/admin/fundraisers/approve',{method:'POST',credentials:'include',
+        headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({id:id, slug:($('slug-'+id)||{}).value||''})})
+       .then(function(r){return r.json()})
+       .then(function(j){
+         if(j&&j.ok){
+           out.textContent='Live at '+j.url+' with access code '+j.pin
+             +'. Emailed to them.';
+           setTimeout(load, 1400);
+         } else {out.className='said bad';out.textContent=(j&&j.error)||'Could not.'}
+       }).catch(function(){out.className='said bad';out.textContent='Could not.'});
+    },
+    no:function(id){
+      var out=$('said-'+id); out.className='said'; out.textContent='Setting aside...';
+      fetch('/api/v1/admin/fundraisers/decline',{method:'POST',credentials:'include',
+        headers:{'Content-Type':'application/json'},body:JSON.stringify({id:id})})
+       .then(function(){load()})
+       .catch(function(){out.className='said bad';out.textContent='Could not.'});
+    }
+  };
+  load();
+})();
+</script>"""
+
+
+@app.get("/portal/admin/fundraisers")
+def portal_admin_fundraisers():
+    user = _get_current_user()
+    if not user or "admin" not in (user.get("roles") or []):
+        return redirect("/signin", code=302)
+    return wv_shell(_FUNDRAISER_ADMIN_PAGE
+                    .replace("__MET_CHROME__", _MET_CHROME_CSS)
+                    .replace("__ADMIN_NAV__", _admin_nav("fundraisers"))
+                    .replace("__WV_FOOTER__",
+                             _FUNDRAISER_ADMIN_SCRIPT + "\n__WV_FOOTER__"))
+
 @app.get("/school/pto")
+def pto_page_redirect():
+    """Dec 15, 2026: a fundraiser is not necessarily a PTO, or even a
+    school. FFA chapters, booster clubs, band parents, athletics. The
+    page lives at /fundraising now; this keeps old links working."""
+    return redirect("/fundraising", code=301)
+
+
+@app.get("/fundraising")
 def school_pto_page():
     return wv_shell(_PTO_PAGE
                     .replace("__WV_FOOTER__", _PTO_SCRIPT + "\n__WV_FOOTER__"))
@@ -30266,6 +31142,33 @@ def _sentry_checkout_preflight():
     return ("", 204)
 
 
+def _sentry_complete_line_items(address_count: int, monthly: bool = False) -> list:
+    """One line, one price. The itemized menu below is right for the
+    a-la-carte product and wrong for this one: a fundraiser buyer picked
+    nothing, so a receipt listing four components they did not choose
+    just raises questions a volunteer cannot answer.
+    """
+    n = max(1, min(int(address_count or 1), SENTRY_COMPLETE_MAX_ADDRESSES))
+    places = "address" if n == 1 else "addresses"
+    return [{
+        "quantity": 1,
+        "price_data": {
+            "currency": "usd",
+            "unit_amount": (SENTRY_COMPLETE_MONTH_CENTS if monthly
+                            else SENTRY_COMPLETE_YEAR_CENTS),
+            "recurring": {"interval": "month" if monthly else "year"},
+            "product_data": {
+                "name": f"{SENTRY_NAME} Complete",
+                "description": (
+                    f"Every National Weather Service warning for {n} "
+                    f"{places}, a text when each one ends, winter storm "
+                    f"and ice heads-ups days ahead, and a morning "
+                    f"forecast every day."),
+            },
+        },
+    }]
+
+
 def _sentry_line_items(address_count: int, pack_allseason: bool, daily: bool = False) -> list:
     """One Stripe line per thing bought, so the customer's receipt reads like
     an itemized bill instead of a lump sum they have to trust."""
@@ -30337,10 +31240,18 @@ def sentry_checkout():
                                data.get("address"))[:300]
     address2 = _compose_address(data.get("street2"), data.get("city2"), data.get("state2"),
                                 data.get("address2"))[:300]
+    address3 = _compose_address(data.get("street3"), data.get("city3"), data.get("state3"),
+                                data.get("address3"))[:300]
     label = (data.get("label") or "").strip()[:60]
     label2 = (data.get("label2") or "").strip()[:60]
-    pack_allseason = bool(data.get("pack_allseason"))
-    daily = bool(data.get("daily"))
+    label3 = (data.get("label3") or "").strip()[:60]
+    # Stormline Complete (Dec 15, 2026): one price, everything on, up to
+    # three addresses. The buyer chose none of the components, so the
+    # flags are set here rather than trusted from the form.
+    complete = bool(data.get("complete"))
+    monthly = bool(data.get("monthly")) and complete
+    pack_allseason = True if complete else bool(data.get("pack_allseason"))
+    daily = True if complete else bool(data.get("daily"))
     gift_from = (data.get("gift_from") or "").strip()[:60]
     # PTO fundraiser attribution (Sep 12, 2026).
     school_slug = (data.get("school") or "").strip()[:80]
@@ -30377,10 +31288,24 @@ def sentry_checkout():
     if address2 and _address_needs_more(address2):
         return jsonify({"ok": False,
                         "error": "Add the city and state to the second address too."}), 400
+    if address3 and not complete:
+        return jsonify({"ok": False,
+                        "error": "A third address comes with Stormline Complete."}), 400
+    if address3 and len(address3) < 8:
+        return jsonify({"ok": False, "error": "The third address needs a full street address, or leave it blank."}), 400
+    if address3 and _address_needs_more(address3):
+        return jsonify({"ok": False,
+                        "error": "Add the city and state to the third address too."}), 400
 
     # Geocode every address up front. A second address that cannot be pinned
     # must fail the whole checkout, not silently vanish after payment.
-    wanted = [(address, label)] + ([(address2, label2)] if address2 else [])
+    wanted = ([(address, label)]
+              + ([(address2, label2)] if address2 else [])
+              + ([(address3, label3)] if address3 else []))
+    if complete and len(wanted) > SENTRY_COMPLETE_MAX_ADDRESSES:
+        return jsonify({"ok": False,
+                        "error": f"Stormline Complete covers up to "
+                                 f"{SENTRY_COMPLETE_MAX_ADDRESSES} addresses."}), 400
     pinned = []
     for addr, lbl in wanted:
         geo = None
@@ -30429,10 +31354,14 @@ def sentry_checkout():
     try:
         session = stripe.checkout.Session.create(
             mode="subscription",
-            line_items=_sentry_line_items(len(pinned), pack_allseason, daily),
+            line_items=(_sentry_complete_line_items(len(pinned), monthly)
+                        if complete
+                        else _sentry_line_items(len(pinned), pack_allseason, daily)),
             customer_email=email,
             metadata={"wv_product": "sentry", "sentry_id": str(sentry_id),
-                      "sentry_ids": ",".join(str(i) for i in sentry_ids)},
+                      "sentry_ids": ",".join(str(i) for i in sentry_ids),
+                      "wv_plan": ("complete-monthly" if (complete and monthly)
+                                  else "complete" if complete else "menu")},
             subscription_data={"metadata": {"wv_product": "sentry",
                                             "sentry_id": str(sentry_id),
                                             "sentry_ids": ",".join(str(i) for i in sentry_ids)}},
