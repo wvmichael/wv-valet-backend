@@ -221,7 +221,7 @@ ROSIE_MISSED_BRIEF_ALERTS_ENABLED = (
 
 # Backend build identity (July 2026). Bumped with every shipped app.py so
 # the Command Center's version light can prove what's actually deployed.
-BACKEND_BUILD = "0702-352"
+BACKEND_BUILD = "0702-355"
 
 # Resend key as a module-level name (July 24, 2026). Two email senders,
 # team invites and Crew welcome emails, referenced this bare name but it
@@ -3062,7 +3062,10 @@ ALTER TABLE sentry_subscribers ADD COLUMN IF NOT EXISTS zone_checked_at BIGINT;
 -- meant a paying subscriber could be silently unreachable while still
 -- being billed, every send burned a failed API call, and there was no
 -- way to see how many people had left. Cleared when they text START.
-ALTER TABLE sentry_subscribers ADD COLUMN IF NOT EXISTS sms_opted_out_at BIGINT;
+ALTER TABLE sentry_subscribers ADD COLUMN IF NOT EXISTS muted_groups TEXT;
+            ALTER TABLE sentry_subscribers ADD COLUMN IF NOT EXISTS quiet_start INTEGER;
+            ALTER TABLE sentry_subscribers ADD COLUMN IF NOT EXISTS quiet_end INTEGER;
+            ALTER TABLE sentry_subscribers ADD COLUMN IF NOT EXISTS sms_opted_out_at BIGINT;
 
 -- Dec 15, 2026. What a fundraiser is actually FOR.
 --
@@ -15891,9 +15894,7 @@ _STORMLINE_HERO = """<div class=hero>
       A Tornado Warning includes your address (Mom's house) until 2:45 AM. Take shelter now:
       interior room, lowest floor, away from windows. We'll text you when it ends.</div>
     <div class=ts>2:51 AM</div>
-    <div class="bub ok"><span class=hd>Warning expired</span>
-      The Tornado Warning for your address has expired. That means the warning ended,
-      has ended.</div>
+    <div class="bub ok"><span class=hd>Warning ended</span> The Tornado Warning for your address has ended.</div>
    </div>
   </div>
  </div>
@@ -16246,9 +16247,7 @@ __WV_HEADER__
           Norman, OK) until 7:15 PM. The Weather Service lists wind to 60 mph and hail
           up to 1 inch. Move indoors, away from windows. We'll text you when it ends.</div>
         <div class=ts>Tuesday 7:19 PM</div>
-        <div class="bub ok"><span class=hd>Warning expired</span>
-          The Severe Thunderstorm Warning for your address has expired. The warning
-          has ended.</div>
+        <div class="bub ok"><span class=hd>Warning ended</span> The Severe Thunderstorm Warning for your address has ended.</div>
       </div>
       <div class=phcap><b>A warning, then word when it ends.</b><br>Nothing in between, and
       nothing when the storm misses you.</div>
@@ -16267,9 +16266,7 @@ __WV_HEADER__
           A Tornado Warning includes your address (Mom's house) until 2:45 AM. Take shelter
           now: interior room, lowest floor, away from windows. We'll text you when it ends.</div>
         <div class=ts>Saturday 2:51 AM</div>
-        <div class="bub ok"><span class=hd>Warning expired</span>
-          The Tornado Warning for your address has expired. The warning ended, not the
-      has ended.</div>
+        <div class="bub ok"><span class=hd>Warning ended</span> The Tornado Warning for your address has ended.</div>
       </div>
       <div class=phcap><b>Tornado warnings ring the phone.</b><br>A text at 2 AM gets slept
       through. A ringing phone does not.</div>
@@ -29182,12 +29179,17 @@ __WV_HEADER__
   addresses</b>, around the clock, for official National Weather Service
   warnings. Tornado, severe storm, flood, winter storm, ice, blizzard, extreme
   cold and heat, high wind, dense fog. When a warning reaches an address they
-  named, we text them. When it has passed, we text them again, which most
+  named, we message them. When it has passed, we message them again, which most
   weather apps never do. Tornado Warnings also ring the phone, because a
   notification banner is easy to sleep through.<br><br>
   It does not follow anyone's phone around. You name the places, and we watch
   them whether you are standing there or three states away. That is the part
   people do not expect, and it is the reason families fill all three.</div>
+
+  <div class=card>__WV_SVG_TEXTS__
+    <div class=fine style="margin-top:12px">This is what a family actually
+    gets. A warning for the address they named, and word when it has ended.</div>
+  </div>
 
   <div class=kh>The question that sells it</div>
   <div class=card>
@@ -29444,6 +29446,54 @@ __WV_FOOTER__"""
     return wv_shell(page)
 
 
+_WV_SVG_TEXTS = """<div style="background:#0A0D14;border:1px solid rgba(30,107,255,.30);border-radius:18px;padding:18px 16px;max-width:520px;margin:0 auto">
+  <div style="color:#6F82A0;font-size:11.5px;letter-spacing:1.4px;margin-bottom:11px">TEXT MESSAGES</div>
+  <div style="color:#8FA6C6;font-size:12.5px;margin-bottom:6px">7:02 PM</div>
+  <div style="background:#191F2B;border-left:4px solid #E0243C;border-radius:0 14px 14px 0;padding:12px 14px;color:#E8EEF7;font-size:15px;line-height:1.5">WeatherValet Stormline: a Severe Thunderstorm Warning includes your address (1205 W Main St) until 7:45 PM. 60 mph wind gusts. Expect damage to trees and power lines.</div>
+  <div style="color:#8FA6C6;font-size:12.5px;margin:14px 0 6px">7:19 PM</div>
+  <div style="background:#13211A;border-left:4px solid #4ED08A;border-radius:0 14px 14px 0;padding:12px 14px;color:#DCEFE3;font-size:15px;line-height:1.5">WeatherValet Stormline: the Severe Thunderstorm Warning for your address (1205 W Main St) has ended.</div>
+  <div style="color:#6F82A0;font-size:13px;margin-top:14px">Nothing in between. Nothing to open.</div>
+</div>"""
+
+_WV_SVG_WARNED_AREA = """<svg viewBox="0 0 360 560" role="img" width="100%"
+  aria-label="Two maps of the same county. In the first, a county-wide alert covers all three towns. In the second, the National Weather Service warning polygon covers only the part of the county your address is in."
+  style="max-width:360px;display:block;margin:0 auto"
+  xmlns="http://www.w3.org/2000/svg"
+  font-family="Inter,-apple-system,Segoe UI,Arial,sans-serif">
+
+  <text x="10" y="20" fill="#E0243C" font-size="14" letter-spacing="1.2">A COUNTY-WIDE ALERT</text>
+  <rect x="10" y="32" width="340" height="196" rx="14" fill="rgba(224,36,60,.13)"
+    stroke="rgba(224,36,60,.55)"/>
+  <circle cx="80"  cy="86"  r="9" fill="#E0243C"/>
+  <circle cx="250" cy="66"  r="9" fill="#E0243C"/>
+  <circle cx="165" cy="138" r="9" fill="#E0243C"/>
+  <text x="98"  y="91"  fill="#F3C9CF" font-size="15">Town</text>
+  <text x="268" y="71"  fill="#F3C9CF" font-size="15">Town</text>
+  <text x="183" y="143" fill="#F3C9CF" font-size="15">Your town</text>
+  <text x="10" y="254" fill="#C9D8F0" font-size="15.5">
+    <tspan x="10" dy="0">All three towns get the same text,</tspan>
+    <tspan x="10" dy="21">including the two the storm misses.</tspan>
+  </text>
+
+  <text x="10" y="293" fill="#4D8FFF" font-size="14" letter-spacing="1.2">THE WARNED AREA</text>
+  <rect x="10" y="304" width="340" height="196" rx="14" fill="none"
+    stroke="rgba(169,180,198,.35)" stroke-dasharray="5 5"/>
+  <path d="M 60 376 L 212 358 L 244 436 L 92 456 Z"
+    fill="rgba(30,107,255,.30)" stroke="#1E6BFF" stroke-width="2"/>
+  <circle cx="80"  cy="358" r="9" fill="#55637C"/>
+  <circle cx="250" cy="338" r="9" fill="#55637C"/>
+  <circle cx="165" cy="410" r="10" fill="#4D8FFF"/>
+  <circle cx="165" cy="410" r="19" fill="none" stroke="#4D8FFF" stroke-width="2" opacity=".55"/>
+  <text x="98"  y="363" fill="#8294AE" font-size="15">Town</text>
+  <text x="268" y="343" fill="#8294AE" font-size="15">Town</text>
+  <text x="165" y="480" fill="#DCE8FA" font-size="15" text-anchor="middle">Your address</text>
+  <text x="10" y="526" fill="#C9D8F0" font-size="15.5">
+    <tspan x="10" dy="0">We message you only when the warned</tspan>
+    <tspan x="10" dy="21">area actually reaches your address.</tspan>
+  </text>
+</svg>"""
+
+
 _COMPLETE_PAGE = """<!doctype html><html lang=en><head><meta charset=utf-8>
 <meta name=viewport content="width=device-width,initial-scale=1">
 <title>__SCHOOL__ &middot; WeatherValet Stormline Complete</title>
@@ -29548,6 +29598,17 @@ __CAUSE_CARD__
   </div>
 
   <div class=card>
+    __WV_SVG_TEXTS__
+    <div style="color:#C7DCCF;font-size:14.5px;line-height:1.6;margin-top:14px">
+      We say the warning has ended. We do not say all clear, because another
+      storm can be twenty miles behind it.</div>
+  </div>
+
+  <div class=card>
+    __WV_SVG_WARNED_AREA__
+  </div>
+
+  <div class=card>
     <h2>Sign up</h2>
     <div class=two>
       <div><label for=c-name>Your name</label>
@@ -29580,6 +29641,15 @@ __CAUSE_CARD__
   your welcome text.</p>
 </div>
 __WV_FOOTER__"""
+
+# The two illustrations are static, so fold them in once at import rather
+# than on every request. Dec 15, 2026.
+for _k, _v in (("__WV_SVG_TEXTS__", _WV_SVG_TEXTS),
+               ("__WV_SVG_WARNED_AREA__", _WV_SVG_WARNED_AREA)):
+    _PTO_PAGE = _PTO_PAGE.replace(_k, _v)
+    _COMPLETE_PAGE = _COMPLETE_PAGE.replace(_k, _v)
+del _k, _v
+
 
 _COMPLETE_SCRIPT = """<script>
 (function(){
@@ -30453,7 +30523,8 @@ def stormline_manage_page(token: str):
         return "<h1>That link is not valid.</h1>", 404
     with db() as conn:
         with conn.cursor() as cur:
-            cur.execute("""SELECT id, name, address, label, daily, send_hour, status
+            cur.execute("""SELECT id, name, address, label, daily, send_hour, status,
+                                  muted_groups, quiet_start, quiet_end, tz_name
                            FROM sentry_subscribers
                            WHERE manage_token = %s ORDER BY id""", (tok,))
             rows = cur.fetchall() or []
@@ -30474,7 +30545,55 @@ def stormline_manage_page(token: str):
     first = ((r.get("name") or "").strip().split(" ") or [""])[0] or "Hello"
     saved_note = ""
     if request.args.get("saved"):
-        saved_note = "<div class=ok>Saved. Your next morning message uses the new time.</div>"
+        saved_note = "<div class=ok>Saved.</div>"
+
+    muted = _sentry_muted_set(r)
+    boxes = "".join(
+        "<label style=\"display:flex;align-items:center;gap:11px;padding:10px 0;"
+        "border-bottom:1px solid rgba(255,255,255,.08);cursor:pointer\">"
+        "<input type=checkbox name=\"g_%s\"%s style=\"width:18px;height:18px;flex:none\">"
+        "<span>%s</span></label>" % (key, ("" if key in muted else " checked"),
+                                     _html_escape(label))
+        for key, label, _evs in _SENTRY_GROUPS)
+
+    def _h12(h):
+        return "%d %s" % ((h % 12) or 12, "AM" if h < 12 else "PM")
+    qs, qe = r.get("quiet_start"), r.get("quiet_end")
+    q_on = qs is not None and qe is not None
+    def _hsel(name, cur, default):
+        opts = "".join(
+            "<option value=\"%d\"%s>%s</option>" % (
+                h, (" selected" if h == (cur if cur is not None else default) else ""),
+                _h12(h))
+            for h in range(24))
+        return ("<select name=\"%s\" style=\"padding:7px 9px;border-radius:7px;"
+                "background:rgba(0,0,0,.3);color:inherit;border:1px solid "
+                "rgba(255,255,255,.2);font:inherit\">%s</select>" % (name, opts))
+
+    alerts_block = (
+        "<div class=card><h2>What we message you about</h2>"
+        "<form method=post action=\"/stormline/manage/" + _html_escape(tok) + "\">"
+        "<input type=hidden name=alerts_form value=1>"
+        "<input type=hidden name=tz id=tzf>"
+        "<label style=\"display:flex;align-items:center;gap:11px;padding:10px 0;"
+        "border-bottom:1px solid rgba(255,255,255,.08);opacity:.75\">"
+        "<input type=checkbox checked disabled style=\"width:18px;height:18px;flex:none\">"
+        "<span>Tornado Warnings <span class=fine>(always on)</span></span></label>"
+        + boxes +
+        "<h2 style=\"margin-top:22px\">Quiet hours</h2>"
+        "<p class=fine>Watches and advisories that arrive in this window wait until "
+        "it is over. Warnings are never held back, at any hour.</p>"
+        "<label style=\"display:flex;align-items:center;gap:11px;padding:10px 0\">"
+        "<input type=checkbox name=quiet_on value=1" + (" checked" if q_on else "") +
+        " style=\"width:18px;height:18px;flex:none\"><span>Hold them between</span></label>"
+        "<div style=\"display:flex;gap:9px;align-items:center;flex-wrap:wrap\">"
+        + _hsel("quiet_start", qs, 21) + "<span>and</span>" + _hsel("quiet_end", qe, 7) +
+        "</div>"
+        "<button type=submit style=\"margin-top:18px\">Save these settings</button>"
+        "</form>"
+        "<script>try{document.getElementById('tzf').value="
+        "Intl.DateTimeFormat().resolvedOptions().timeZone||''}catch(e){}</script>"
+        "</div>")
 
     daily_block = ""
     if any(x.get("daily") for x in rows):
@@ -30493,6 +30612,7 @@ def stormline_manage_page(token: str):
             + "<p class=sub>" + _html_escape(first) + ", everything on this account.</p>"
             + saved_note
             + "<div class=card><h2>Addresses being watched</h2><ul>" + addresses + "</ul></div>"
+            + alerts_block
             + daily_block
             + "<div class=card><h2>Anything else</h2><p class=fine>To change a phone "
               "number, add an address, or cancel, email "
@@ -30505,17 +30625,51 @@ def stormline_manage_page(token: str):
 @app.post("/stormline/manage/<token>")
 def stormline_manage_save(token: str):
     tok = (token or "").strip()[:64]
-    try:
-        hour = int(request.form.get("send_hour") or 7)
-    except Exception:
-        hour = 7
-    if hour < 4 or hour > 11:
-        hour = 7
-    with db() as conn:
-        with conn.cursor() as cur:
-            cur.execute("""UPDATE sentry_subscribers SET send_hour = %s, updated_at = %s
-                           WHERE manage_token = %s""",
-                        (hour, int(time.time() * 1000), tok))
+    now_ms = int(time.time() * 1000)
+    # Two forms post here. Only write the fields the submitted form
+    # actually carried, or saving your hazard choices would silently
+    # reset the morning message back to 7 AM.
+    if request.form.get("alerts_form"):
+        muted = ",".join(k for k, _lbl, _e in _SENTRY_GROUPS
+                         if not request.form.get("g_" + k))
+        qs = qe = None
+        if request.form.get("quiet_on"):
+            try:
+                qs = int(request.form.get("quiet_start"))
+                qe = int(request.form.get("quiet_end"))
+            except (TypeError, ValueError):
+                qs = qe = None
+            if qs is not None and (not 0 <= qs <= 23 or not 0 <= qe <= 23 or qs == qe):
+                qs = qe = None
+        tz = (request.form.get("tz") or "").strip()[:64]
+        with db() as conn:
+            with conn.cursor() as cur:
+                cur.execute("""UPDATE sentry_subscribers
+                                  SET muted_groups = %s, quiet_start = %s,
+                                      quiet_end = %s, updated_at = %s
+                                WHERE manage_token = %s""",
+                            (muted, qs, qe, now_ms, tok))
+                # Quiet hours are meaningless without a zone, so take the
+                # browser's when they give us one.
+                if tz:
+                    cur.execute("""UPDATE sentry_subscribers SET tz_name = %s
+                                    WHERE manage_token = %s
+                                      AND (tz_name IS NULL OR tz_name = '')""",
+                                (tz, tok))
+        return redirect("/stormline/manage/" + tok + "?saved=1", code=303)
+
+    if request.form.get("send_hour") is not None:
+        try:
+            hour = int(request.form.get("send_hour") or 7)
+        except Exception:
+            hour = 7
+        if hour < 4 or hour > 11:
+            hour = 7
+        with db() as conn:
+            with conn.cursor() as cur:
+                cur.execute("""UPDATE sentry_subscribers SET send_hour = %s, updated_at = %s
+                               WHERE manage_token = %s""",
+                            (hour, now_ms, tok))
     return redirect("/stormline/manage/" + tok + "?saved=1", code=303)
 
 
@@ -30858,9 +31012,7 @@ __WV_HEADER__
         until 7:15 PM. The Weather Service lists wind to 60 mph and hail up to 1 inch.
         Move indoors, away from windows.</div>
       <div class=tstamp>Tuesday 7:19 PM</div>
-      <div class="bub ok"><span class=hd>Warning expired</span>
-        The Severe Thunderstorm Warning for your address has expired. The warning ended,
-        has ended.</div>
+      <div class="bub ok"><span class=hd>Warning ended</span> The Severe Thunderstorm Warning for your address has ended.</div>
     </div>
    </div>
   </div>
@@ -30882,9 +31034,7 @@ __WV_HEADER__
         A Tornado Warning includes your address (Mom's house) until 2:45 AM. Take shelter now:
         interior room, lowest floor, away from windows.</div>
       <div class=tstamp>Saturday 2:51 AM</div>
-      <div class="bub ok"><span class=hd>Warning expired</span>
-        The Tornado Warning for your address has expired. The warning ended, not the
-      has ended.</div>
+      <div class="bub ok"><span class=hd>Warning ended</span> The Tornado Warning for your address has ended.</div>
     </div>
    </div>
    <div>
@@ -48664,6 +48814,20 @@ def _fetch_active_nws_alerts() -> list:
         # touches. Zone first, county only as a fallback.
         ugc_codes = geocode.get("UGC") or []
         match_mode = "polygon" if has_polygon else "county"
+        # Dec 16, 2026. We read when an alert was issued and when it
+        # ends, and never when the hazard actually BEGINS. So a Wind
+        # Advisory issued at 2 AM for a 10 AM wind event was messaged at
+        # 2 AM, waking people to tell them about wind that was still
+        # eight hours away and reading as though it were happening now.
+        onset_str = props.get("onset") or props.get("effective")
+        onset_ms = None
+        if onset_str:
+            try:
+                from datetime import datetime as _dt
+                onset_ms = int(_dt.fromisoformat(
+                    onset_str.replace("Z", "+00:00")).timestamp() * 1000)
+            except (ValueError, TypeError):
+                pass
         expires_str = props.get("expires") or props.get("ends")
         expires_ms = None
         if expires_str:
@@ -48694,6 +48858,7 @@ def _fetch_active_nws_alerts() -> list:
             "message_type": props.get("messageType") or "",
             "vtec": (props.get("parameters") or {}).get("VTEC") or [],
             "expires_at": expires_ms,
+            "onset_at": onset_ms,
             # NWS tags for the warning graphic (Aug 9, 2026)
             "parameters": props.get("parameters") or {},
         })
@@ -51556,7 +51721,8 @@ def _sentry_damage_tier(alert: dict) -> str:
     thunderstorm escalates the same way through its own threat field.
     """
     params = alert.get("parameters") or {}
-    for field in ("tornadoDamageThreat", "thunderstormDamageThreat"):
+    for field in ("tornadoDamageThreat", "thunderstormDamageThreat",
+                  "flashFloodDamageThreat"):
         vals = params.get(field) or []
         for v in vals:
             v = str(v).strip().upper()
@@ -51655,6 +51821,32 @@ def _sentry_ensure_zone(sub) -> tuple:
     return zone, county
 
 
+# Postal abbreviation to state FIPS, so a county UGC can be turned into
+# the SAME code the Weather Service puts on an alert. INC011 -> 018011.
+_STATE_FIPS = {
+    "AL": "01", "AK": "02", "AZ": "04", "AR": "05", "CA": "06", "CO": "08",
+    "CT": "09", "DE": "10", "DC": "11", "FL": "12", "GA": "13", "HI": "15",
+    "ID": "16", "IL": "17", "IN": "18", "IA": "19", "KS": "20", "KY": "21",
+    "LA": "22", "ME": "23", "MD": "24", "MA": "25", "MI": "26", "MN": "27",
+    "MS": "28", "MO": "29", "MT": "30", "NE": "31", "NV": "32", "NH": "33",
+    "NJ": "34", "NM": "35", "NY": "36", "NC": "37", "ND": "38", "OH": "39",
+    "OK": "40", "OR": "41", "PA": "42", "RI": "44", "SC": "45", "SD": "46",
+    "TN": "47", "TX": "48", "UT": "49", "VT": "50", "VA": "51", "WA": "53",
+    "WV": "54", "WI": "55", "WY": "56", "AS": "60", "GU": "66", "MP": "69",
+    "PR": "72", "VI": "78",
+}
+
+
+def _same_code_for_county_ugc(county_ugc: str):
+    """INC011 -> "018011". None when the state is not one we know, which
+    includes the marine zones, so those simply do not match by county."""
+    c = (county_ugc or "").strip().upper()
+    if len(c) < 6 or not c[-3:].isdigit():
+        return None
+    st = _STATE_FIPS.get(c[:2])
+    return ("0" + st + c[-3:]) if st else None
+
+
 def _sentry_alert_covers(alert: dict, sub, geom_str) -> bool:
     """Does this alert cover this address?
 
@@ -51676,13 +51868,117 @@ def _sentry_alert_covers(alert: dict, sub, geom_str) -> bool:
         return True
     if county and county in ugc:
         return True
-    # SAME codes are 6-digit (0 + 5-digit county FIPS); a county UGC is
-    # two letters, a C, then the 3-digit county code. Compare the tail.
-    if county and len(county) >= 6 and same:
-        state_c, num = county[:2], county[-3:]
-        if any(c.endswith(num) for c in same):
+    # Dec 17, 2026. This used to compare only the last three digits of
+    # the county code, so INC011 (Boone County, Indiana) matched county
+    # 011 in every other state: Davis County Utah, Orleans County
+    # Vermont, Cayuga County New York. That is how a Lebanon subscriber
+    # was sent a Winter Storm Warning for 1 to 3 feet of snow. Build the
+    # whole SAME code and compare all six digits.
+    if county and same:
+        want = _same_code_for_county_ugc(county)
+        if want and want in same:
             return True
     return False
+
+
+# ── Subscriber hazard choices (Dec 16, 2026) ────────────────────────────
+# Michael's rule: Tornado Warning always sends and cannot be switched off
+# or silenced. Everything else is a checkbox, every box checked by
+# default. A Flash Flood Emergency ignores its checkbox too, because that
+# tier is issued for flooding that is already killing people. A Severe
+# Thunderstorm Warning tagged destructive stays under its own checkbox,
+# which was a deliberate call, not an oversight.
+_SENTRY_ALWAYS_EVENTS = ("Tornado Warning",)
+
+_SENTRY_GROUPS = (
+    ("tornado_watch", "Tornado Watches",
+     ("Tornado Watch",)),
+    ("severe", "Severe thunderstorms",
+     ("Severe Thunderstorm Warning", "Severe Thunderstorm Watch")),
+    ("flood", "Flooding",
+     ("Flash Flood Warning", "Flood Warning")),
+    ("winter", "Winter storms, ice and snow",
+     ("Winter Storm Warning", "Ice Storm Warning", "Blizzard Warning",
+      "Snow Squall Warning", "Winter Weather Advisory")),
+    ("cold", "Cold, freeze and frost",
+     ("Extreme Cold Warning", "Cold Weather Advisory", "Freeze Warning",
+      "Hard Freeze Warning", "Frost Advisory")),
+    ("heat", "Heat",
+     ("Extreme Heat Warning", "Excessive Heat Warning")),
+    ("wind", "Wind",
+     ("High Wind Warning", "Wind Advisory")),
+    ("fog", "Dense fog",
+     ("Dense Fog Advisory",)),
+    ("air", "Air quality",
+     ("Air Quality Alert",)),
+)
+_SENTRY_GROUP_OF = {ev: key for key, _lbl, evs in _SENTRY_GROUPS for ev in evs}
+
+
+def _sentry_muted_set(sub: dict) -> set:
+    """Which hazard groups this subscriber has switched off. Stored as a
+    comma list of the groups they turned OFF, so an untouched account and
+    a brand new column both mean everything is on."""
+    raw = (sub.get("muted_groups") or "").strip()
+    return {p.strip() for p in raw.split(",") if p.strip()}
+
+
+def _sentry_wants_event(sub: dict, event: str, alert: dict) -> bool:
+    if event in _SENTRY_ALWAYS_EVENTS:
+        return True
+    if event == "Flash Flood Warning" and _sentry_damage_tier(alert) == "CATASTROPHIC":
+        return True            # Flash Flood Emergency
+    group = _SENTRY_GROUP_OF.get(event)
+    if not group:
+        return True            # anything unmapped keeps its old behaviour
+    return group not in _sentry_muted_set(sub)
+
+
+def _sentry_quietable(event: str) -> bool:
+    """What may wait until morning. Anything the Weather Service calls a
+    Warning wakes you. Advisories, alerts and watches can wait, with one
+    exception: a Tornado Watch overnight is the heads-up that comes
+    before a 3 AM warning, so it is never held back."""
+    if event.endswith("Warning") or event == "Tornado Watch":
+        return False
+    return True
+
+
+def _sentry_in_quiet_hours(sub: dict, now_ms: int) -> bool:
+    """True if it is currently inside this subscriber's quiet window.
+    Fails open: with no timezone on file we do not hold anything back,
+    because guessing the zone could silence a message at the wrong hour."""
+    qs, qe = sub.get("quiet_start"), sub.get("quiet_end")
+    if qs is None or qe is None or qs == qe:
+        return False
+    tz_name = sub.get("tz_name")
+    if not tz_name:
+        return False
+    try:
+        from zoneinfo import ZoneInfo
+        from datetime import datetime as _dt, timezone as _tzs
+        hour = _dt.fromtimestamp(now_ms / 1000, _tzs.utc).astimezone(
+            ZoneInfo(tz_name)).hour
+    except Exception:
+        return False
+    if qs < qe:                      # 13 to 17
+        return qs <= hour < qe
+    return hour >= qs or hour < qe   # 21 to 7, across midnight
+
+
+def _sentry_window_phrase(alert: dict, now_ms: int) -> str:
+    """"until 6 PM" when it is already happening, "from 10 AM to 6 PM"
+    when it has not started yet. Saying "until 6 PM" about wind that
+    begins at ten in the morning is what made a calm 2 AM read wrong."""
+    until = _relay_local_time(alert.get("expires_at"), None)
+    onset = alert.get("onset_at")
+    if onset and onset > now_ms + 45 * 60 * 1000:
+        starts = _relay_local_time(onset, None)
+        if starts and until:
+            return f"from {starts} to {until}"
+        if starts:
+            return f"beginning {starts}"
+    return f"until {until}" if until else ""
 
 
 def _sentry_relay_warning(alert: dict) -> int:
@@ -51705,7 +52001,8 @@ def _sentry_relay_warning(alert: dict) -> int:
     geom_str = json.dumps(geom) if geom else None
     now_ms = int(time.time() * 1000)
     cols = ("""id, phone, phone2, address, label, lat, lng, tornado_call,
-               nws_zone, nws_county_ugc, zone_checked_at""")
+               nws_zone, nws_county_ugc, zone_checked_at,
+               muted_groups, quiet_start, quiet_end, tz_name""")
     with db() as conn:
         with conn.cursor() as cur:
             if pack_only:
@@ -51738,6 +52035,14 @@ def _sentry_relay_warning(alert: dict) -> int:
     for sub in subs:
         try:
             if not _sentry_alert_covers(alert, sub, geom_str):
+                continue
+            if not _sentry_wants_event(sub, event, alert):
+                continue
+            # Held, not dropped. We do not claim it in the relay log, so
+            # the next tick after their quiet hours end picks it up and
+            # sends it, provided it is still in force. One that expired
+            # overnight is not news in the morning.
+            if _sentry_quietable(event) and _sentry_in_quiet_hours(sub, now_ms):
                 continue
             # Have we already told this address about this warning, at
             # this severity or worse? Keyed on the Weather Service's own
@@ -51788,6 +52093,7 @@ def _sentry_relay_warning(alert: dict) -> int:
             if not claimed and not escalated:
                 continue
             until = _relay_local_time(alert.get("expires_at"), None)
+            when = _sentry_window_phrase(alert, now_ms)
             where = sub.get("label") or sub["address"]
             # A rehearsal must say so in the message itself, or somebody
             # takes shelter for a warning that does not exist.
@@ -51814,7 +52120,7 @@ def _sentry_relay_warning(alert: dict) -> int:
                 continue
 
             body = f"{prefix}WeatherValet Stormline: {article} {event} includes your address ({where})"
-            body += f" until {until}." if until else "."
+            body += f" {when}." if when else "."
             # What this storm will do, in the Weather Service's words. The
             # tags (wind, hail) come first where NWS gave them, then their
             # own WHAT and IMPACTS text.
