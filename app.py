@@ -221,7 +221,7 @@ ROSIE_MISSED_BRIEF_ALERTS_ENABLED = (
 
 # Backend build identity (July 2026). Bumped with every shipped app.py so
 # the Command Center's version light can prove what's actually deployed.
-BACKEND_BUILD = "0702-357"
+BACKEND_BUILD = "0702-358"
 
 # Resend key as a module-level name (July 24, 2026). Two email senders,
 # team invites and Crew welcome emails, referenced this bare name but it
@@ -3479,6 +3479,9 @@ ALTER TABLE users ADD COLUMN IF NOT EXISTS trial_cohort TEXT;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS trial_category TEXT;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS trial_started_at BIGINT;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS trial_ends_at BIGINT;
+-- Dec 22, 2026: the smallest trial threshold we have already alerted on,
+-- so each trial raises each flag once. NULL means nothing sent yet.
+ALTER TABLE users ADD COLUMN IF NOT EXISTS trial_alert_stage INTEGER;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS trial_status TEXT;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS trial_business_name TEXT;
 CREATE INDEX IF NOT EXISTS idx_users_trial_status ON users(trial_status) WHERE trial_status IS NOT NULL;
@@ -40968,7 +40971,15 @@ __ADMIN_NAV__
     <button id=legacy-go style="width:auto">Review the legacy base</button>
   </div>
   <div id=legacy-out></div>
-  <div class=fh style="margin-top:30px">Billing audit</div>
+  <div class=fh style="margin-top:30px">Didn't finish checkout</div>
+<div class=findnote>People who filled in the form and reached the payment
+page but never completed. These are the warmest names we have and nothing
+has ever shown them to us. Kevin Holle sat in here from May.</div>
+<div class=findbar style="margin-top:6px">
+<button id=aband-go style="width:auto">Show unfinished checkouts</button>
+</div>
+<div id=aband-out></div>
+<div class=fh style="margin-top:30px">Billing audit</div>
   <div class=findnote>Checks everyone actively receiving service against Stripe,
   live. Finds the quiet problem: people getting messages who are not being
   invoiced. Read-only; changes nothing.</div>
@@ -41266,6 +41277,39 @@ document.getElementById('map-go').addEventListener('click', function(){
       btn.disabled = false; btn.textContent = 'Build a test warning map';
       out.innerHTML = '<div class=fcard>Connection problem. Try again.</div>';
     });
+});
+document.getElementById('aband-go').addEventListener('click', function(){
+  var btn = this; btn.disabled = true; btn.textContent = 'Looking...';
+  var out = document.getElementById('aband-out');
+  fetch('/api/v1/admin/abandoned-checkouts', {credentials:'include'})
+  .then(function(r){ return r.json(); })
+  .then(function(d){
+    btn.disabled = false; btn.textContent = 'Show unfinished checkouts';
+    if (!d.ok) {
+      out.innerHTML = '<div class=fcard>' + fesc(d.error || 'Could not load.') + '</div>';
+      return;
+    }
+    if (!d.count) {
+      out.innerHTML = '<div class=fcard>Nobody is sitting unfinished right now.</div>';
+      return;
+    }
+    var h = '<div class=fcard><b>' + d.count + ' unfinished</b>. '
+      + 'They got to the payment page and never came back.</div>';
+    d.people.forEach(function(p){
+      h += '<div class=fcard><b>' + fesc(p.name || '(no name)') + '</b>'
+        + ' <span class="tag int">' + fesc(p.kind) + '</span>'
+        + (p.attempts > 1 ? ' <span class="tag int">tried ' + p.attempts + ' times</span>' : '')
+        + '<br>' + fesc(p.email || '')
+        + (p.phone ? ' &middot; ' + fesc(p.phone) : '')
+        + (p.detail ? '<br><span class=dim>' + fesc(p.detail) + '</span>' : '')
+        + '<br><span class=dim>' + p.days_ago + ' day'
+        + (p.days_ago === 1 ? '' : 's') + ' ago</span></div>';
+    });
+    out.innerHTML = h;
+  }).catch(function(){
+    btn.disabled = false; btn.textContent = 'Show unfinished checkouts';
+    out.innerHTML = '<div class=fcard>Connection problem. Try again.</div>';
+  });
 });
 document.getElementById('billing-go').addEventListener('click', function(){
   var btn = this; btn.disabled = true; btn.textContent = 'Checking Stripe...';
@@ -41597,6 +41641,130 @@ def _stripe_billing_status(customer_id, email):
 @app.route("/api/v1/admin/billing-audit", methods=["OPTIONS"])
 def _admin_billing_audit_preflight():
     return ("", 204)
+
+
+@app.route("/api/v1/admin/abandoned-checkouts", methods=["OPTIONS"])
+def admin_abandoned_preflight():
+    return ("", 204)
+
+
+@app.get("/api/v1/admin/abandoned-checkouts")
+def admin_abandoned_checkouts():
+    """People who got as far as a payment page and never came back.
+
+    Dec 22, 2026. Pro writes a draft row before sending somebody to
+    Stripe and stamps consumed_at only once the subscription actually
+    exists, and Stormline writes its subscriber rows as 'pending' for the
+    same reason. Both were write-only: nothing ever read back the ones
+    that never completed, so somebody who typed in their address, picked
+    their crew size and entered a card simply vanished. Kevin Holle sat
+    in here since May. These are the warmest names the business has.
+    """
+    user = _get_current_user()
+    if user is None:
+        return jsonify({"ok": False, "error": "not-authenticated"}), 401
+    if "admin" not in (user.get("roles") or []):
+        return jsonify({"ok": False, "error": "forbidden"}), 403
+
+    now_ms = int(time.time() * 1000)
+    # A checkout open in another tab is not abandoned yet.
+    cutoff = now_ms - 30 * 60 * 1000
+    out = []
+    # Each source stands alone. One of them failing should cost us that
+    # half of the list, not the whole page.
+    try:
+        with db() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """SELECT id, payload, created_at
+                         FROM pro_signup_drafts
+                        WHERE consumed_at IS NULL
+                          AND created_at < %s
+                        ORDER BY created_at DESC
+                        LIMIT 200""",
+                    (cutoff,))
+                for r in cur.fetchall() or []:
+                    p = r.get("payload")
+                    if isinstance(p, str):
+                        try:
+                            p = json.loads(p)
+                        except Exception:
+                            p = {}
+                    p = p or {}
+                    out.append({
+                        "kind": "Pro",
+                        "created_at": r.get("created_at"),
+                        "days_ago": max(0, (now_ms - int(r.get("created_at") or now_ms))
+                                        // 86400000),
+                        "email": p.get("email") or "",
+                        "name": p.get("name") or p.get("company") or "",
+                        "phone": p.get("phone") or "",
+                        "detail": _abandoned_pro_detail(p),
+                    })
+    except Exception as e:
+        print(f"[abandoned] pro drafts failed: {e!r}", flush=True)
+
+    try:
+        with db() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """SELECT id, email, name, phone, address, label, created_at
+                         FROM sentry_subscribers
+                        WHERE status = 'pending'
+                          AND created_at < %s
+                        ORDER BY created_at DESC
+                        LIMIT 200""",
+                    (cutoff,))
+                for r in cur.fetchall() or []:
+                    out.append({
+                        "kind": "Stormline",
+                        "created_at": r.get("created_at"),
+                        "days_ago": max(0, (now_ms - int(r.get("created_at") or now_ms))
+                                        // 86400000),
+                        "email": r.get("email") or "",
+                        "name": r.get("name") or "",
+                        "phone": r.get("phone") or "",
+                        "detail": (r.get("label") or r.get("address") or ""),
+                    })
+    except Exception as e:
+        print(f"[abandoned] stormline failed: {e!r}", flush=True)
+
+    # One person who tried three times is one person to call, not three.
+    seen, people = {}, []
+    for row in sorted(out, key=lambda x: x.get("created_at") or 0, reverse=True):
+        key = (row["email"] or "").strip().lower() or f"row:{len(people)}"
+        if key in seen:
+            kept = seen[key]
+            kept["attempts"] += 1
+            # Keep the latest attempt, but a half-filled retry should not
+            # lose what they typed the first time. Whoever calls them
+            # wants the fullest picture, not the most recent one.
+            for field in ("name", "phone", "detail"):
+                if not kept.get(field) and row.get(field):
+                    kept[field] = row[field]
+            continue
+        row["attempts"] = 1
+        seen[key] = row
+        people.append(row)
+    return jsonify({"ok": True, "count": len(people), "people": people})
+
+
+def _abandoned_pro_detail(p: dict) -> str:
+    """What they were in the middle of buying, in words."""
+    bits = []
+    try:
+        users = int(p.get("users") or p.get("pro_users") or 0)
+        locs = int(p.get("locations") or p.get("pro_locations") or 0)
+    except (TypeError, ValueError):
+        users = locs = 0
+    if users:
+        bits.append(f"{users} person" if users == 1 else f"{users} people")
+    if locs:
+        bits.append(f"{locs} location" if locs == 1 else f"{locs} locations")
+    addr = p.get("address") or p.get("pro_address") or ""
+    if addr:
+        bits.append(str(addr).split(",")[0])
+    return ", ".join(bits)
 
 
 @app.get("/api/v1/admin/billing-audit")
@@ -46739,6 +46907,107 @@ def _process_pending_briefs() -> None:
         _release_scheduler_lock(_lock_conn, _LOCK_KEY)
 
 
+def _alarm_trials_ending() -> None:
+    """Say out loud that a trial is running out. Dec 22, 2026.
+
+    Day-31 expiry has always been manual here and nothing revoked or
+    reported anything, so five trials ran out over the summer with
+    nobody noticing until Chris went looking in December. Flags each
+    trial at seven days, three days, and the day it ends. The column
+    records the smallest threshold already sent, so each trial raises
+    each flag exactly once however often this runs.
+    """
+    now_ms = int(time.time() * 1000)
+    day = 86400000
+    due = []
+    try:
+        with db() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """SELECT u.id, u.name, u.email, u.trial_ends_at,
+                              u.trial_alert_stage, sr.name AS rep_name
+                         FROM users u
+                    LEFT JOIN sales_attributions sa ON sa.user_id = u.id
+                    LEFT JOIN sales_reps sr ON sr.slug = sa.rep_slug
+                        WHERE u.is_active = TRUE
+                          AND u.trial_ends_at IS NOT NULL
+                          AND NOT EXISTS (SELECT 1 FROM user_roles ur
+                                           WHERE ur.user_id = u.id
+                                             AND ur.role = 'subscriber')""")
+                rows = cur.fetchall() or []
+
+                for r in rows:
+                    te = int(r.get("trial_ends_at") or 0)
+                    if te < 1e12:            # seconds, not milliseconds
+                        te *= 1000
+                    days_left = (te - now_ms) // day
+                    stage = r.get("trial_alert_stage")
+                    # A comp is a very long extension, not a trial ending.
+                    if days_left > 30:
+                        continue
+                    hit = None
+                    # Smallest first. Going the other way, a trial with two
+                    # days left trips the seven day flag and never reaches
+                    # the urgent ones.
+                    for threshold in (0, 3, 7):
+                        if days_left <= threshold and (stage is None or stage > threshold):
+                            hit = threshold
+                            break
+                    if hit is None:
+                        continue
+                    due.append((r, days_left, hit))
+                    cur.execute(
+                        "UPDATE users SET trial_alert_stage = %s WHERE id = %s",
+                        (hit, r["id"]))
+    except Exception as e:
+        print(f"[trial-alarm] query failed: {e!r}", flush=True)
+        return
+
+    if not due:
+        return
+
+    api_key = os.environ.get("RESEND_API_KEY", "")
+    if not api_key:
+        return
+    from_addr = os.environ.get("RESEND_FROM_EMAIL",
+                               "WeatherValet <hello@weathervalet.ai>")
+    lines = []
+    for r, days_left, _hit in due:
+        who = r.get("name") or r.get("email") or f"user {r['id']}"
+        rep = r.get("rep_name")
+        when = ("ended %d day%s ago" % (abs(days_left), "" if abs(days_left) == 1 else "s")
+                if days_left < 0 else
+                "ends today" if days_left == 0 else
+                "ends in %d day%s" % (days_left, "" if days_left == 1 else "s"))
+        lines.append("%s (%s) %s%s"
+                     % (who, r.get("email") or "no email", when,
+                        " - rep %s" % rep if rep else ""))
+
+    n = len(due)
+    subject = "%d trial%s need%s a decision" % (n, "" if n == 1 else "s",
+                                                "s" if n == 1 else "")
+    body_text = ("Trials coming to an end:\n\n- "
+                 + "\n- ".join(lines)
+                 + "\n\nA trial that runs out quietly is a sale nobody said "
+                   "no to. Book the close call or let them go on purpose."
+                   "\n\nSubscribers: https://weathervalet.ai/portal/admin/subscribers")
+    for to in ("michael@weathervalet.com",):
+        try:
+            payload = json.dumps({"from": from_addr, "to": [to],
+                                  "subject": subject, "text": body_text}
+                                 ).encode("utf-8")
+            req = urllib.request.Request(
+                "https://api.resend.com/emails", data=payload, method="POST",
+                headers={"Authorization": f"Bearer {api_key}",
+                         "Content-Type": "application/json",
+                         "User-Agent": "WeatherValet-Backend/1.0 (+https://weathervalet.ai)"})
+            with urllib.request.urlopen(req, timeout=10):
+                pass
+        except Exception as e:
+            print(f"[trial-alarm] email to {to} failed: {e!r}", flush=True)
+    print(f"[trial-alarm] flagged {n}", flush=True)
+
+
 def _alarm_expired_briefs() -> None:
     """Expire overdue drafts and make the silence loud (Aug 29, 2026).
 
@@ -46914,6 +47183,7 @@ def _alarm_expired_briefs() -> None:
 
 def _process_pending_briefs_inner() -> None:
     _alarm_expired_briefs()
+    _alarm_trials_ending()
     """Original body of _process_pending_briefs. Extracted May 22, 2026
     so the outer function can wrap it in an advisory lock without a
     massive indent change. Do not call this directly — use
