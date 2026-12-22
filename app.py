@@ -221,7 +221,7 @@ ROSIE_MISSED_BRIEF_ALERTS_ENABLED = (
 
 # Backend build identity (July 2026). Bumped with every shipped app.py so
 # the Command Center's version light can prove what's actually deployed.
-BACKEND_BUILD = "0702-358"
+BACKEND_BUILD = "0702-359"
 
 # Resend key as a module-level name (July 24, 2026). Two email senders,
 # team invites and Crew welcome emails, referenced this bare name but it
@@ -40973,8 +40973,9 @@ __ADMIN_NAV__
   <div id=legacy-out></div>
   <div class=fh style="margin-top:30px">Didn't finish checkout</div>
 <div class=findnote>People who filled in the form and reached the payment
-page but never completed. These are the warmest names we have and nothing
-has ever shown them to us. Kevin Holle sat in here from May.</div>
+page but never completed, pulled from our own records and from Stripe.
+These are the warmest names we have and nothing has ever shown
+them to us.</div>
 <div class=findbar style="margin-top:6px">
 <button id=aband-go style="width:auto">Show unfinished checkouts</button>
 </div>
@@ -41728,6 +41729,51 @@ def admin_abandoned_checkouts():
                     })
     except Exception as e:
         print(f"[abandoned] stormline failed: {e!r}", flush=True)
+
+    # Stripe is the only place that knows about every failed attempt,
+    # whatever flow it came from. The plain subscribe checkout writes
+    # nothing before redirecting, so Kevin Holle's two tries in May left
+    # no trace here at all; Stripe had them both. A subscription that
+    # reached 'incomplete_expired' is somebody whose first payment never
+    # completed inside the window Stripe allows.
+    try:
+        if stripe and STRIPE_SECRET_KEY:
+            subs = stripe.Subscription.list(status="incomplete_expired", limit=100)
+            for s in (subs.get("data") or []):
+                cust_id = s.get("customer")
+                email = name = ""
+                if cust_id:
+                    try:
+                        c = stripe.Customer.retrieve(cust_id)
+                        email = (c.get("email") or "")
+                        name = (c.get("name") or "")
+                    except Exception:
+                        pass
+                created = int(s.get("created") or 0) * 1000
+                plan = ""
+                try:
+                    items = (s.get("items") or {}).get("data") or []
+                    if items:
+                        price = items[0].get("price") or {}
+                        amount = price.get("unit_amount")
+                        nick = price.get("nickname") or ""
+                        if amount:
+                            plan = f"${amount / 100:.2f}"
+                            if nick:
+                                plan += f" {nick}"
+                except Exception:
+                    pass
+                out.append({
+                    "kind": "Stripe",
+                    "created_at": created,
+                    "days_ago": max(0, (now_ms - created) // 86400000) if created else 0,
+                    "email": email,
+                    "name": name,
+                    "phone": "",
+                    "detail": (plan + " - first payment never completed").strip(" -"),
+                })
+    except Exception as e:
+        print(f"[abandoned] stripe failed: {e!r}", flush=True)
 
     # One person who tried three times is one person to call, not three.
     seen, people = {}, []
