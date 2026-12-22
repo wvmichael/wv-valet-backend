@@ -221,7 +221,7 @@ ROSIE_MISSED_BRIEF_ALERTS_ENABLED = (
 
 # Backend build identity (July 2026). Bumped with every shipped app.py so
 # the Command Center's version light can prove what's actually deployed.
-BACKEND_BUILD = "0702-356"
+BACKEND_BUILD = "0702-357"
 
 # Resend key as a module-level name (July 24, 2026). Two email senders,
 # team invites and Crew welcome emails, referenced this bare name but it
@@ -21437,7 +21437,10 @@ def admin_tier_list():
                                           sr.name AS rep_name,
                                           sc.primary_met_id,
                                           u.stripe_customer_id,
-                                          (u.password_hash IS NOT NULL) AS has_password
+                                          (u.password_hash IS NOT NULL) AS has_password,
+                                  EXISTS (SELECT 1 FROM user_roles ur
+                                           WHERE ur.user_id = u.id
+                                             AND ur.role = 'subscriber') AS is_subscriber
                                      FROM users u
                                 LEFT JOIN sales_attributions sa ON sa.user_id = u.id
                                 LEFT JOIN sales_reps sr ON sr.slug = sa.rep_slug
@@ -21457,7 +21460,10 @@ def admin_tier_list():
                 elif tier == "crew":
                     cur.execute("""SELECT u.id, u.name, u.email, u.phone,
                                           r.granted_at AS created_at,
-                                          (u.password_hash IS NOT NULL) AS has_password
+                                          (u.password_hash IS NOT NULL) AS has_password,
+                                  EXISTS (SELECT 1 FROM user_roles ur
+                                           WHERE ur.user_id = u.id
+                                             AND ur.role = 'subscriber') AS is_subscriber
                                      FROM users u
                                      JOIN user_roles r ON r.user_id = u.id AND r.role = 'crew'
                                  ORDER BY r.granted_at DESC LIMIT 400""")
@@ -22029,6 +22035,15 @@ _ADMIN_SUBS_SCRIPT = """<script>
   // change a phone number, set a password when somebody cannot get in,
   // extend a trial, mark them discounted, assign a rep, or nudge them.
   function wvBadge(r){
+    // Dec 22, 2026: this used to read the trial dates first, so anybody who
+    // trialled and then paid stayed branded "Trial expired" for good. Real
+    // customers looked like dead leads and the whole pipeline read wrong.
+    // Subscription status comes first now; trial dates only describe
+    // somebody who never became a subscriber.
+    if(r.is_subscriber && r.is_active){
+      return ' <span class="tag" style="background:rgba(126,226,168,.12);'
+        +'border:1px solid rgba(126,226,168,.45);color:#7EE2A8">Subscriber</span>';
+    }
     if(r.trial_ends_at){
       var te=Number(r.trial_ends_at); if(te<1e12) te*=1000;
       var dl=Math.ceil((te-Date.now())/86400000);
