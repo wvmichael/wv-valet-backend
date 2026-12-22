@@ -221,7 +221,7 @@ ROSIE_MISSED_BRIEF_ALERTS_ENABLED = (
 
 # Backend build identity (July 2026). Bumped with every shipped app.py so
 # the Command Center's version light can prove what's actually deployed.
-BACKEND_BUILD = "0702-359"
+BACKEND_BUILD = "0702-360"
 
 # Resend key as a module-level name (July 24, 2026). Two email senders,
 # team invites and Crew welcome emails, referenced this bare name but it
@@ -46977,9 +46977,18 @@ def _alarm_trials_ending() -> None:
                     LEFT JOIN sales_reps sr ON sr.slug = sa.rep_slug
                         WHERE u.is_active = TRUE
                           AND u.trial_ends_at IS NOT NULL
+                          AND COALESCE(u.trial_status, '') <> 'converted'
                           AND NOT EXISTS (SELECT 1 FROM user_roles ur
                                            WHERE ur.user_id = u.id
-                                             AND ur.role = 'subscriber')""")
+                                             AND ur.role = 'subscriber')
+                          -- Staff carry trial dates too. Chris Sramek
+                          -- appeared in the first run of this alarm as a
+                          -- lead to chase, which he is not.
+                          AND NOT EXISTS (SELECT 1 FROM user_roles ur2
+                                           WHERE ur2.user_id = u.id
+                                             AND ur2.role IN ('met','admin','rep','crew'))
+                          AND NOT EXISTS (SELECT 1 FROM sales_reps sr2
+                                           WHERE LOWER(sr2.email) = LOWER(u.email))""")
                 rows = cur.fetchall() or []
 
                 for r in rows:
@@ -46990,6 +46999,18 @@ def _alarm_trials_ending() -> None:
                     stage = r.get("trial_alert_stage")
                     # A comp is a very long extension, not a trial ending.
                     if days_left > 30:
+                        continue
+                    # Historical mute. The brief alarm next door learned
+                    # this the hard way in August by emailing 1,160 rows
+                    # on its first run; this one did the same thing on
+                    # Dec 22 with twelve trials up to 159 days dead. A
+                    # trial that ended months ago is not a decision
+                    # waiting to be made, it is already made. Stamp it
+                    # silently so the alarm reports the present.
+                    if days_left < -14:
+                        cur.execute(
+                            "UPDATE users SET trial_alert_stage = 0 WHERE id = %s",
+                            (r["id"],))
                         continue
                     hit = None
                     # Smallest first. Going the other way, a trial with two
