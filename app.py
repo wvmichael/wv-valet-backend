@@ -221,7 +221,7 @@ ROSIE_MISSED_BRIEF_ALERTS_ENABLED = (
 
 # Backend build identity (July 2026). Bumped with every shipped app.py so
 # the Command Center's version light can prove what's actually deployed.
-BACKEND_BUILD = "0702-355"
+BACKEND_BUILD = "0702-356"
 
 # Resend key as a module-level name (July 24, 2026). Two email senders,
 # team invites and Crew welcome emails, referenced this bare name but it
@@ -14812,6 +14812,10 @@ def gameday_checkout():
         return jsonify({"ok": False, "error": "Payments aren't configured yet."}), 503
     try:
         session = stripe.checkout.Session.create(
+            # Card only. Dec 22, 2026: left open, Stripe offered bank
+            # debit, and an unverified debit expires silently ten days
+            # later with the buyer believing they had paid.
+            payment_method_types=["card"],
             mode="payment",
             line_items=[{
                 "quantity": quantity,
@@ -17459,6 +17463,10 @@ def pro_checkout():
 
     try:
         session = stripe.checkout.Session.create(
+            # Card only. Dec 22, 2026: left open, Stripe offered bank
+            # debit, and an unverified debit expires silently ten days
+            # later with the buyer believing they had paid.
+            payment_method_types=["card"],
             mode="subscription",
             line_items=_pro_line_items(users, locations),
             customer_email=email,
@@ -30430,6 +30438,10 @@ def watch_checkout():
         return jsonify({"ok": False, "error": "Payments aren't configured yet."}), 503
     try:
         session = stripe.checkout.Session.create(
+            # Card only. Dec 22, 2026: left open, Stripe offered bank
+            # debit, and an unverified debit expires silently ten days
+            # later with the buyer believing they had paid.
+            payment_method_types=["card"],
             mode="payment",
             line_items=[{
                 "quantity": 1,
@@ -31537,6 +31549,10 @@ def sentry_checkout():
         return jsonify({"ok": False, "error": "Payments aren't configured yet."}), 503
     try:
         session = stripe.checkout.Session.create(
+            # Card only. Dec 22, 2026: left open, Stripe offered bank
+            # debit, and an unverified debit expires silently ten days
+            # later with the buyer believing they had paid.
+            payment_method_types=["card"],
             mode="subscription",
             line_items=(_sentry_complete_line_items(len(pinned), monthly)
                         if complete
@@ -50970,10 +50986,10 @@ def _daily_precip_phrase(fc: dict) -> str:
     return out
 
 
-def _stormline_daily_body(fc: dict, where: str) -> str:
-    """Build the morning message. Reformatted NWS wording, never rewritten,
-    always labeled so nobody mistakes it for a Meteorologist or for an
-    official government product."""
+def _stormline_daily_line(fc: dict) -> str:
+    """The forecast sentence on its own, with no heading and no
+    disclaimer, so one phone watching several addresses can be sent
+    one message instead of one per address. Dec 22, 2026."""
     if not fc:
         return ""
     bits = []
@@ -50991,6 +51007,14 @@ def _stormline_daily_body(fc: dict, where: str) -> str:
         bits.append(f"{fc['next_name']}: {fc.get('next_short') or ''} "
                     f"{fc['next_temp']}{fc.get('temp_unit') or 'F'}.".replace("  ", " "))
     line = " ".join(bits).strip()
+    return line
+
+
+def _stormline_daily_body(fc: dict, where: str) -> str:
+    """Build the morning message. Reformatted NWS wording, never rewritten,
+    always labeled so nobody mistakes it for a Meteorologist or for an
+    official government product."""
+    line = _stormline_daily_line(fc)
     if not line:
         return ""
     head = f"WeatherValet Stormline Daily for {where}:"
@@ -51003,9 +51027,33 @@ def _stormline_daily_body(fc: dict, where: str) -> str:
     return f"{head} {line} {tail}"
 
 
+def _stormline_daily_multi(items: list) -> str:
+    """One morning message covering several addresses on one phone. The
+    heading and the disclaimer are paid once instead of once per address,
+    which halves the segments and, more to the point, means a family
+    watching three places wakes to one message rather than three."""
+    lines = []
+    for where, fc in items:
+        line = _stormline_daily_line(fc)
+        if line:
+            lines.append(f"{where}: {line}")
+    if not lines:
+        return ""
+    if len(lines) == 1:
+        return ("WeatherValet Stormline Daily for " + lines[0] + " "
+                "Automated NWS forecast summary (not meteorologist-reviewed).")
+    body = "\n".join(lines)
+    return ("WeatherValet Stormline Daily:\n" + body + "\n"
+            "Automated NWS forecast summary (not meteorologist-reviewed).")
+
+
 def _stormline_daily_pass() -> int:
     """Each tick: send the morning message to any Daily subscriber whose
-    chosen local hour has arrived and who has not been sent one today."""
+    chosen local hour has arrived and who has not been sent one today.
+
+    Dec 22, 2026: grouped by phone. Rows are one per watched address, so a
+    family watching three places used to get three separate messages every
+    morning at the same minute. Now they get one covering all three."""
     sent = 0
     try:
         with db() as conn:
@@ -51016,36 +51064,52 @@ def _stormline_daily_pass() -> int:
                                WHERE status = 'active' AND daily = TRUE
                                  AND lat IS NOT NULL
                                  AND sms_opted_out_at IS NULL
+                               ORDER BY id
                                LIMIT 500""")
                 rows = cur.fetchall() or []
     except Exception as e:
         print(f"[stormline-daily] subscriber query failed: {e!r}", flush=True)
         return 0
 
+    # One group per phone. A malformed number would collapse every such row
+    # into one group, so fall back to the raw value rather than a shared "".
+    groups = {}
     for r in rows:
+        key = _phone_last10(r.get("phone")) or (r.get("phone") or "").strip() or f"id:{r['id']}"
+        groups.setdefault(key, []).append(r)
+
+    for key, grp in groups.items():
+        first = grp[0]
         try:
-            tzname = r.get("tz_name") or "America/Indiana/Indianapolis"
+            tzname = first.get("tz_name") or "America/Indiana/Indianapolis"
             try:
                 now_local = datetime.now(ZoneInfo(tzname))
             except Exception:
                 now_local = datetime.now(ZoneInfo("America/Indiana/Indianapolis"))
             ymd = now_local.strftime("%Y-%m-%d")
-            if r.get("last_daily_ymd") == ymd:
+            # Every address on the phone has to still be owed today's
+            # message; one already marked means this group is part done.
+            due = [r for r in grp if r.get("last_daily_ymd") != ymd]
+            if not due:
                 continue
             # 0 is a valid hour, so a falsy check would silently move a
             # midnight subscriber to 7 AM. Check for None explicitly.
-            _h = r.get("send_hour")
+            _h = first.get("send_hour")
             send_hour = 7 if _h is None else int(_h)
             if now_local.hour < send_hour:
                 continue
-            fc = _nws_point_forecast(float(r["lat"]), float(r["lng"]))
-            where = r.get("label") or (r.get("address") or "").split(",")[0]
-            body = _stormline_daily_body(fc, where)
+            items = []
+            for r in due:
+                fc = _nws_point_forecast(float(r["lat"]), float(r["lng"]))
+                where = r.get("label") or (r.get("address") or "").split(",")[0]
+                items.append((where, fc))
+            body = _stormline_daily_multi(items)
             if not body:
                 # No forecast means no message. Never invent one.
                 continue
             ok = False
-            for tphone in [r["phone"]] + ([r["phone2"]] if r.get("phone2") else []):
+            for tphone in ([first["phone"]]
+                           + ([first["phone2"]] if first.get("phone2") else [])):
                 if send_sms(tphone, body):
                     ok = True
             if ok:
@@ -51058,14 +51122,15 @@ def _stormline_daily_pass() -> int:
             if ok or gave_up:
                 with db() as conn:
                     with conn.cursor() as cur:
-                        cur.execute("UPDATE sentry_subscribers SET last_daily_ymd = %s WHERE id = %s",
-                                    (ymd, r["id"]))
+                        cur.execute(
+                            "UPDATE sentry_subscribers SET last_daily_ymd = %s "
+                            "WHERE id = ANY(%s)",
+                            (ymd, [r["id"] for r in due]))
         except Exception as e:
-            print(f"[stormline-daily] send failed for {r.get('id')}: {e!r}", flush=True)
+            print(f"[stormline-daily] send failed for {key}: {e!r}", flush=True)
     if sent:
         print(f"[stormline-daily] sent {sent}", flush=True)
     return sent
-
 
 def _nws_county_state(lat: float, lng: float):
     """(county_name, state) for a point, from the NWS points API. Two
@@ -68254,6 +68319,7 @@ def review_tip(review_token: str):
 
         session_params = {
             "mode": "payment",
+            "payment_method_types": ["card"],
             "line_items": [{
                 "price_data": {
                     "currency": "usd",
