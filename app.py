@@ -221,7 +221,7 @@ ROSIE_MISSED_BRIEF_ALERTS_ENABLED = (
 
 # Backend build identity (July 2026). Bumped with every shipped app.py so
 # the Command Center's version light can prove what's actually deployed.
-BACKEND_BUILD = "0702-360"
+BACKEND_BUILD = "0702-361"
 
 # Resend key as a module-level name (July 24, 2026). Two email senders,
 # team invites and Crew welcome emails, referenced this bare name but it
@@ -3063,6 +3063,7 @@ ALTER TABLE sentry_subscribers ADD COLUMN IF NOT EXISTS zone_checked_at BIGINT;
 -- being billed, every send burned a failed API call, and there was no
 -- way to see how many people had left. Cleared when they text START.
 ALTER TABLE sentry_subscribers ADD COLUMN IF NOT EXISTS muted_groups TEXT;
+            ALTER TABLE sentry_subscribers ADD COLUMN IF NOT EXISTS spc_alert_ymd TEXT;
             ALTER TABLE sentry_subscribers ADD COLUMN IF NOT EXISTS quiet_start INTEGER;
             ALTER TABLE sentry_subscribers ADD COLUMN IF NOT EXISTS quiet_end INTEGER;
             ALTER TABLE sentry_subscribers ADD COLUMN IF NOT EXISTS sms_opted_out_at BIGINT;
@@ -48309,6 +48310,7 @@ def _brief_scheduler_loop() -> None:
             print(f"[rain-alert] tick failed: {e!r}", flush=True)
         try:
             _stormline_daily_pass()
+            _spc_outlook_pass()
         except Exception as e:
             print(f"[stormline-daily] tick failed: {e!r}", flush=True)
         try:
@@ -51338,6 +51340,83 @@ def _daily_precip_phrase(fc: dict) -> str:
     return out
 
 
+# ── SPC convective outlooks (Dec 22, 2026) ─────────────────────────────
+# The one thing a phone's built-in alerts do not do is tell you the day
+# before. Warnings fire when it is already happening; an outlook says
+# something may be coming. Thresholds are deliberate: a Slight risk is a
+# 5% chance of a tornado somewhere within 25 miles of you, so nineteen
+# times in twenty nothing happens near the address. Messaging on that
+# teaches people our messages do not matter, and the bill for that is
+# paid by the 3 AM warning. So Marginal and Slight ride along in the
+# morning brief that already goes out, and only Enhanced or worse is
+# worth its own message.
+_SPC_GEOJSON = "https://www.spc.noaa.gov/products/outlook/day%dotlk_cat.nolyr.geojson"
+_SPC_LEVELS = {"TSTM": 0, "MRGL": 1, "SLGT": 2, "ENH": 3, "MDT": 4, "HIGH": 5}
+_SPC_WORDS = {1: "Marginal", 2: "Slight", 3: "Enhanced", 4: "Moderate", 5: "High"}
+_SPC_ALERT_FROM = 3          # Enhanced and above get their own message
+_SPC_CACHE = {}              # day -> (fetched_ms, [(level, geometry), ...])
+_SPC_CACHE_MS = 20 * 60 * 1000
+
+
+def _spc_fetch_outlook(day: int):
+    """The categorical outlook polygons for Day 1 or Day 2, cached.
+
+    SPC reissues a handful of times a day, so a twenty minute cache is
+    plenty and keeps us from fetching once per subscriber per tick."""
+    now_ms = int(time.time() * 1000)
+    hit = _SPC_CACHE.get(day)
+    if hit and now_ms - hit[0] < _SPC_CACHE_MS:
+        return hit[1]
+    shapes = []
+    try:
+        req = urllib.request.Request(
+            _SPC_GEOJSON % day,
+            headers={"User-Agent": "WeatherValet-Backend/1.0 (+https://weathervalet.ai)"})
+        with urllib.request.urlopen(req, timeout=12) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        for feat in (data.get("features") or []):
+            props = (feat or {}).get("properties") or {}
+            label = (props.get("LABEL") or "").strip().upper()
+            level = _SPC_LEVELS.get(label)
+            geom = (feat or {}).get("geometry")
+            if level and geom:          # level 0 is general thunder, skip
+                shapes.append((level, geom))
+    except Exception as e:
+        print(f"[spc] day {day} fetch failed: {e!r}", flush=True)
+        # Keep yesterday's answer rather than silently reporting no risk.
+        return hit[1] if hit else []
+    _SPC_CACHE[day] = (now_ms, shapes)
+    return shapes
+
+
+def _spc_risk_for(lat: float, lng: float, day: int = 1):
+    """The highest categorical risk covering this point, or None.
+
+    Returns (level, word), e.g. (2, "Slight"). The outlook is a stack of
+    nested polygons, so the answer is the largest level that contains
+    the point, never the first one found."""
+    best = 0
+    for level, geom in _spc_fetch_outlook(day):
+        if level <= best:
+            continue
+        try:
+            if _point_in_polygon_geojson(lat, lng, json.dumps(geom)):
+                best = level
+        except Exception:
+            continue
+    return (best, _SPC_WORDS[best]) if best else None
+
+
+def _spc_brief_line(lat: float, lng: float) -> str:
+    """One line for the morning brief when today carries a risk."""
+    hit = _spc_risk_for(lat, lng, 1)
+    if not hit:
+        return ""
+    _level, word = hit
+    return ("The Storm Prediction Center has your address in a "
+            f"{word} risk for severe storms today.")
+
+
 def _stormline_daily_line(fc: dict) -> str:
     """The forecast sentence on its own, with no heading and no
     disclaimer, so one phone watching several addresses can be sent
@@ -51379,7 +51458,7 @@ def _stormline_daily_body(fc: dict, where: str) -> str:
     return f"{head} {line} {tail}"
 
 
-def _stormline_daily_multi(items: list) -> str:
+def _stormline_daily_multi(items: list, extra: str = "") -> str:
     """One morning message covering several addresses on one phone. The
     heading and the disclaimer are paid once instead of once per address,
     which halves the segments and, more to the point, means a family
@@ -51391,12 +51470,119 @@ def _stormline_daily_multi(items: list) -> str:
             lines.append(f"{where}: {line}")
     if not lines:
         return ""
+    tail = (" " + extra if extra else "")
     if len(lines) == 1:
-        return ("WeatherValet Stormline Daily for " + lines[0] + " "
+        return ("WeatherValet Stormline Daily for " + lines[0] + tail + " "
                 "Automated NWS forecast summary (not meteorologist-reviewed).")
     body = "\n".join(lines)
-    return ("WeatherValet Stormline Daily:\n" + body + "\n"
+    return ("WeatherValet Stormline Daily:\n" + body
+            + ("\n" + extra if extra else "") + "\n"
             "Automated NWS forecast summary (not meteorologist-reviewed).")
+
+
+def _spc_outlook_pass() -> int:
+    """Message Stormline subscribers when SPC puts their address in an
+    Enhanced risk or worse, once for tomorrow and once for today.
+
+    Deliberately not Slight. A Slight is a 5% tornado chance inside a 25
+    mile circle, which is almost always nothing at the address; it rides
+    in the morning brief instead. Enhanced is rare enough that it means
+    something every time it lands, which is the only way the message
+    keeps its force.
+    """
+    sent = 0
+    # Cheap guard first. On most days SPC draws no Enhanced anywhere in
+    # the country, and this runs every sixty seconds. No point testing
+    # every subscriber against polygons that cannot qualify.
+    if not any(level >= _SPC_ALERT_FROM
+               for day in (1, 2)
+               for level, _g in _spc_fetch_outlook(day)):
+        return 0
+    try:
+        with db() as conn:
+            with conn.cursor() as cur:
+                cur.execute("""SELECT id, phone, phone2, address, label, lat, lng,
+                                      tz_name, muted_groups, quiet_start, quiet_end,
+                                      spc_alert_ymd
+                               FROM sentry_subscribers
+                               WHERE status = 'active' AND lat IS NOT NULL
+                                 AND sms_opted_out_at IS NULL
+                               ORDER BY id LIMIT 500""")
+                rows = cur.fetchall() or []
+    except Exception as e:
+        print(f"[spc-pass] query failed: {e!r}", flush=True)
+        return 0
+
+    groups = {}
+    for r in rows:
+        key = _phone_last10(r.get("phone")) or (r.get("phone") or "").strip() or f"id:{r['id']}"
+        groups.setdefault(key, []).append(r)
+
+    for key, grp in groups.items():
+        first = grp[0]
+        try:
+            # Rides with the severe thunderstorm choice. Somebody who has
+            # switched severe storms off does not want a heads-up either.
+            if "severe" in _sentry_muted_set(first):
+                continue
+            tzname = first.get("tz_name") or "America/Indiana/Indianapolis"
+            try:
+                now_local = datetime.now(ZoneInfo(tzname))
+            except Exception:
+                now_local = datetime.now(ZoneInfo("America/Indiana/Indianapolis"))
+            ymd = now_local.strftime("%Y-%m-%d")
+
+            best_today = best_tmrw = 0
+            for r in grp:
+                lat, lng = float(r["lat"]), float(r["lng"])
+                h1 = _spc_risk_for(lat, lng, 1)
+                h2 = _spc_risk_for(lat, lng, 2)
+                if h1 and h1[0] > best_today:
+                    best_today = h1[0]
+                if h2 and h2[0] > best_tmrw:
+                    best_tmrw = h2[0]
+
+            if best_today >= _SPC_ALERT_FROM:
+                when, level = "today", best_today
+            elif best_tmrw >= _SPC_ALERT_FROM:
+                when, level = "tomorrow", best_tmrw
+            else:
+                continue
+
+            # One per day per phone. An outlook that climbs from Enhanced
+            # to Moderate is worth saying again, so the stamp carries the
+            # level it was sent at.
+            stamp = f"{ymd}:{when}:{level}"
+            already = [r.get("spc_alert_ymd") for r in grp]
+            if all(a and a >= stamp for a in already):
+                continue
+            # Never in the middle of the night. This is a heads-up about
+            # something that has not started, not a warning.
+            if now_local.hour < 7 or now_local.hour >= 21:
+                continue
+
+            where = first.get("label") or (first.get("address") or "").split(",")[0]
+            body = (f"WeatherValet Stormline: the Storm Prediction Center has "
+                    f"your address ({where}) in a {_SPC_WORDS[level]} risk for "
+                    f"severe storms {when}. Automated NWS outlook summary "
+                    f"(not meteorologist-reviewed).")
+            ok = False
+            for tphone in ([first["phone"]]
+                           + ([first["phone2"]] if first.get("phone2") else [])):
+                if send_sms(tphone, body):
+                    ok = True
+            if ok:
+                sent += 1
+                with db() as conn:
+                    with conn.cursor() as cur:
+                        cur.execute("UPDATE sentry_subscribers SET spc_alert_ymd = %s "
+                                    "WHERE id = ANY(%s)",
+                                    (stamp, [r["id"] for r in grp]))
+        except Exception as e:
+            print(f"[spc-pass] failed for {key}: {e!r}", flush=True)
+    if sent:
+        print(f"[spc-pass] sent {sent}", flush=True)
+    return sent
 
 
 def _stormline_daily_pass() -> int:
@@ -51455,7 +51641,20 @@ def _stormline_daily_pass() -> int:
                 fc = _nws_point_forecast(float(r["lat"]), float(r["lng"]))
                 where = r.get("label") or (r.get("address") or "").split(",")[0]
                 items.append((where, fc))
-            body = _stormline_daily_multi(items)
+            # Highest risk across the addresses on this phone, said once.
+            spc = ""
+            try:
+                best = 0
+                for r in due:
+                    hit = _spc_risk_for(float(r["lat"]), float(r["lng"]), 1)
+                    if hit and hit[0] > best:
+                        best = hit[0]
+                if best:
+                    spc = ("The Storm Prediction Center has your address in a "
+                           f"{_SPC_WORDS[best]} risk for severe storms today.")
+            except Exception as e:
+                print(f"[stormline-daily] spc lookup failed: {e!r}", flush=True)
+            body = _stormline_daily_multi(items, spc)
             if not body:
                 # No forecast means no message. Never invent one.
                 continue
