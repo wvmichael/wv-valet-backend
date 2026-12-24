@@ -221,7 +221,7 @@ ROSIE_MISSED_BRIEF_ALERTS_ENABLED = (
 
 # Backend build identity (July 2026). Bumped with every shipped app.py so
 # the Command Center's version light can prove what's actually deployed.
-BACKEND_BUILD = "0702-365"
+BACKEND_BUILD = "0702-366"
 
 # Resend key as a module-level name (July 24, 2026). Two email senders,
 # team invites and Crew welcome emails, referenced this bare name but it
@@ -75378,6 +75378,117 @@ def sales_campaign_letter():
     return _CAMPAIGN_LETTER_HTML
 
 
+def _out_unsub_secret() -> str:
+    return (os.environ.get("SESSION_SECRET")
+            or os.environ.get("WV_ADMIN_PASS")
+            or "wv-outreach-unsub-fallback")
+
+
+def _out_make_unsub_token(contact_id: int) -> str:
+    """Signed, stateless, and separate from the accuracy-email tokens so
+    one cannot be replayed against the other."""
+    import hashlib
+    msg = f"outreach-unsub:{contact_id}".encode("utf-8")
+    sig = hmac.new(_out_unsub_secret().encode("utf-8"),
+                   msg, hashlib.sha256).hexdigest()
+    return f"{contact_id}.{sig[:20]}"
+
+
+def _out_verify_unsub_token(token: str):
+    try:
+        parts = (token or "").split(".")
+        if len(parts) != 2:
+            return None
+        cid = int(parts[0])
+        if hmac.compare_digest(_out_make_unsub_token(cid), token):
+            return cid
+    except Exception:
+        pass
+    return None
+
+
+def _out_unsub_url(contact_id: int) -> str:
+    base = os.environ.get("FRONTEND_BASE_URL", "https://weathervalet.ai").rstrip("/")
+    return f"{base}/outreach/unsubscribe/{_out_make_unsub_token(contact_id)}"
+
+
+# The physical postal address CAN-SPAM requires on every cold email.
+# Set WV_POSTAL_ADDRESS in the environment; the send refuses without it
+# rather than going out non-compliant.
+def _out_postal_address() -> str:
+    return (os.environ.get("WV_POSTAL_ADDRESS") or "").strip()
+
+
+_OUT_UNSUB_PAGE = """<!doctype html><html lang=en><head><meta charset=utf-8>
+<meta name=viewport content="width=device-width,initial-scale=1">
+<title>Unsubscribe - WeatherValet</title><meta name=robots content="noindex">
+<style>
+body{background:#0A0E17;color:#EAF1FF;margin:0;
+  font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+  display:flex;align-items:center;justify-content:center;min-height:100vh;padding:24px}
+.card{max-width:520px;border:1px solid rgba(126,182,255,.25);border-radius:16px;
+  padding:34px 32px;background:rgba(255,255,255,.03)}
+h1{font-size:26px;font-weight:800;letter-spacing:-.02em;margin:0 0 14px}
+p{color:#B8C7DE;font-size:16px;line-height:1.7;margin:0 0 18px}
+b{color:#fff}
+button{background:#1E6BFF;border:0;color:#fff;border-radius:10px;padding:13px 22px;
+  font-size:16px;font-weight:700;cursor:pointer;font-family:inherit}
+.done{color:#4ADE80;font-weight:700}
+.small{font-size:13.5px;color:#8FA6C6;margin-top:22px}
+</style></head><body><div class=card>__BODY__</div></body></html>"""
+
+
+@app.get("/outreach/unsubscribe/<token>")
+def outreach_unsubscribe_page(token: str):
+    """A confirmation page, not a one-click link.
+
+    Corporate mail scanners follow every link in an incoming message. A
+    GET that unsubscribes on sight would retire contacts who never
+    touched it, and in this system an unsubscribe cannot be undone.
+    """
+    cid = _out_verify_unsub_token(token)
+    if not cid:
+        return wv_shell(_OUT_UNSUB_PAGE.replace("__BODY__",
+            "<h1>That link did not work</h1><p>It may have been cut in half by "
+            "an email program. Reply to the message you received and we will "
+            "take you off by hand.</p>")), 404
+    body = (f"<h1>Unsubscribe</h1>"
+            f"<p>This stops WeatherValet outreach email to this address. "
+            f"It does not affect any weather alerts you subscribe to.</p>"
+            f"<form method=post action='/outreach/unsubscribe/{_html_escape(token)}'>"
+            f"<button type=submit>Unsubscribe me</button></form>"
+            f"<p class=small>We keep a record of the request so you are not "
+            f"contacted again by mistake.</p>")
+    return wv_shell(_OUT_UNSUB_PAGE.replace("__BODY__", body))
+
+
+@app.post("/outreach/unsubscribe/<token>")
+def outreach_unsubscribe_do(token: str):
+    cid = _out_verify_unsub_token(token)
+    if not cid:
+        return wv_shell(_OUT_UNSUB_PAGE.replace("__BODY__",
+            "<h1>That link did not work</h1><p>Reply to the message you "
+            "received and we will take you off by hand.</p>")), 404
+    _out_record_unsubscribe(cid)
+    return wv_shell(_OUT_UNSUB_PAGE.replace("__BODY__",
+        "<h1>Done</h1><p class=done>You are unsubscribed.</p>"
+        "<p>You will not receive outreach email from us again. If you "
+        "subscribe to WeatherValet weather alerts, those are separate and "
+        "keep coming.</p>"))
+
+
+def _out_email_footer(contact_id: int) -> str:
+    """Every cold email ends with this. Without a postal address it
+    returns empty, and the send refuses rather than going out short of
+    what the law requires."""
+    addr = _out_postal_address()
+    if not addr:
+        return ""
+    return (f"\n\n---\nYou received this because your office handles weather "
+            f"decisions in your county.\nUnsubscribe: {_out_unsub_url(contact_id)}\n"
+            f"{addr}")
+
+
 @app.post("/api/v1/outreach/import")
 def outreach_import():
     """Paste a list in, as CSV or tab separated.
@@ -75643,6 +75754,13 @@ def _outreach_send_pass() -> int:
     """Drain the queue, at most five a day, never ahead of subscribers."""
     _out_expire_queue()
     if not _OUT_SENDING_ENABLED:
+        return 0
+    # No postal address, no send. CAN-SPAM requires one on every cold
+    # email, and a missing environment variable must not quietly produce
+    # non-compliant mail.
+    if not _out_postal_address():
+        print("[outreach] sending is on but WV_POSTAL_ADDRESS is unset; "
+              "refusing to send", flush=True)
         return 0
     if _out_active_warning_now():
         return 0
