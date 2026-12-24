@@ -1390,6 +1390,13 @@ CREATE TABLE IF NOT EXISTS outreach_campaigns (
     hazard_ends_at  BIGINT NOT NULL,      -- queue expiry, not a display field
     counties        TEXT,                 -- comma separated
     categories      TEXT,
+    -- The Meteorologist's own words. Nothing here is generated: an
+    -- empty field means the email does not render, rather than being
+    -- filled in by software.
+    email1_hook     TEXT,                 -- "Snow is coming Thursday"
+    email2_quote    TEXT,                 -- what he issued, verbatim
+    email2_quoted_at TEXT,                -- and when, in his words
+    email2_outcome  TEXT,                 -- what actually happened
     subject_version TEXT,                 -- stamped on every send, so we can
     body_version    TEXT,                 -- tell which wording earned replies
     status          TEXT NOT NULL DEFAULT 'open',
@@ -75378,6 +75385,123 @@ def sales_campaign_letter():
     return _CAMPAIGN_LETTER_HTML
 
 
+# ══ The two emails ════════════════════════════════════════════════════
+# Frames with slots. Every weather word in a sent message was typed by a
+# Meteorologist; nothing here writes one. A missing slot means the email
+# does not render, rather than software filling the gap.
+
+class OutreachCopyError(Exception):
+    """The Met's text broke a standing rule, or a required slot is empty."""
+
+
+def _out_check_met_text(label: str, text: str) -> str:
+    """Standing rules, enforced rather than remembered."""
+    t = (text or "").strip()
+    if not t:
+        raise OutreachCopyError(
+            f"{label} is empty. A Meteorologist has to write this; "
+            f"the software will not fill it in.")
+    if "%" in t:
+        raise OutreachCopyError(
+            f"{label} contains a percentage. The standing rule with the "
+            f"Mets is no percentages in weather copy. Say whether it will "
+            f"happen and when, and how much if the amount is worth knowing.")
+    if "\u2014" in t or "\u2013" in t:
+        raise OutreachCopyError(
+            f"{label} contains a dash character we do not use. Rewrite it "
+            f"with a comma or a full stop.")
+    for phrase in ("all clear", "all-clear"):
+        if phrase in t.lower():
+            raise OutreachCopyError(
+                f"{label} says \"all clear\". We never say that, because "
+                f"another storm may be twenty miles behind it.")
+    return t
+
+
+def _out_subject(hazard: str, place: str, met_name: str) -> str:
+    """Chris's own format. The hazard earns the open, the place says why
+    it matters to them, and his name and title are the credibility."""
+    h = (hazard or "").strip()
+    p = (place or "").strip()
+    bits = [b for b in (h, p) if b]
+    bits.append(f"Meteorologist {met_name.strip()}")
+    return " | ".join(bits)
+
+
+def _out_compose_email1(camp: dict, contact: dict, met_name: str) -> dict:
+    """Before the weather.
+
+    Not a forecast. Michael's call: the storm is the reason the email
+    gets read, not the product being given away. So it carries the
+    hazard and the day and no amounts, and it ends with a question,
+    because a question is what earns a reply.
+    """
+    hook = _out_check_met_text("The opening line", camp.get("email1_hook"))
+    place = (contact.get("county") or "").strip()
+    place = f"{place} County" if place and "county" not in place.lower() else place
+    who = (contact.get("name") or "").strip().split(" ")[0] or "there"
+    foot = _out_email_footer(contact["id"])
+    if not foot:
+        raise OutreachCopyError(
+            "No postal address is set, so this email cannot legally go "
+            "out. Set WV_POSTAL_ADDRESS first.")
+    body = (
+        f"{who},\n\n"
+        f"{hook}\n\n"
+        f"I am a Meteorologist with WeatherValet. We watch the weather at "
+        f"specific addresses and message the people who have to make a "
+        f"call about it, while there is still time to make one.\n\n"
+        f"Not a forecast for the region. The weather at your yard, your "
+        f"shop, your route, from a Meteorologist whose name you know.\n\n"
+        f"Would it be useful to see what that would have looked like for "
+        f"{place or 'your county'} this week?\n\n"
+        f"Meteorologist {met_name}\nWeatherValet"
+        f"{foot}")
+    return {"subject": _out_subject(camp.get("hazard"), place, met_name),
+            "body": body}
+
+
+def _out_compose_email2(camp: dict, contact: dict, met_name: str) -> dict:
+    """After the weather.
+
+    The whole argument is the timestamp. We quote what the Meteorologist
+    issued, word for word, next to what happened, and the time proves we
+    said it beforehand. The software selects and arranges. It does not
+    write a single weather word.
+    """
+    quote = _out_check_met_text("The quoted forecast", camp.get("email2_quote"))
+    when = (camp.get("email2_quoted_at") or "").strip()
+    if not when:
+        raise OutreachCopyError(
+            "The time the forecast was issued is missing. Without it this "
+            "email has no argument to make.")
+    outcome = _out_check_met_text("What actually happened",
+                                  camp.get("email2_outcome"))
+    place = (contact.get("county") or "").strip()
+    place = f"{place} County" if place and "county" not in place.lower() else place
+    who = (contact.get("name") or "").strip().split(" ")[0] or "there"
+    foot = _out_email_footer(contact["id"])
+    if not foot:
+        raise OutreachCopyError(
+            "No postal address is set, so this email cannot legally go "
+            "out. Set WV_POSTAL_ADDRESS first.")
+    body = (
+        f"{who},\n\n"
+        f"I wrote this at {when}, before any of it happened:\n\n"
+        f"  \"{quote}\"\n\n"
+        f"Here is how it turned out:\n\n"
+        f"  {outcome}\n\n"
+        f"That is the whole product. Not a weather app telling you what "
+        f"the sky is doing now. A Meteorologist telling you what is coming "
+        f"to your address, early enough to do something about it.\n\n"
+        f"Want me to do the same for you on the next one?\n\n"
+        f"Meteorologist {met_name}\nWeatherValet"
+        f"{foot}")
+    return {"subject": _out_subject(f"What we said before the {camp.get('hazard')}",
+                                    place, met_name),
+            "body": body}
+
+
 def _out_unsub_secret() -> str:
     return (os.environ.get("SESSION_SECRET")
             or os.environ.get("WV_ADMIN_PASS")
@@ -75487,6 +75611,53 @@ def _out_email_footer(contact_id: int) -> str:
     return (f"\n\n---\nYou received this because your office handles weather "
             f"decisions in your county.\nUnsubscribe: {_out_unsub_url(contact_id)}\n"
             f"{addr}")
+
+
+@app.post("/api/v1/outreach/preview")
+def outreach_preview():
+    """Render either email exactly as it would send, against a real
+    contact. The only way to know what a template says is to read it as
+    the recipient will."""
+    user = _get_current_user()
+    if not user or not _is_sales_rep(user):
+        return jsonify({"ok": False, "error": "not-authorized"}), 403
+    b = request.get_json(silent=True) or {}
+    kind = (b.get("kind") or "email1").strip()
+    met_name = (b.get("met_name") or user.get("name") or "").strip()
+    if not met_name:
+        return jsonify({"ok": False, "error": "no-met-name",
+                        "message": "Whose name goes on this?"}), 400
+    camp = {"hazard": (b.get("hazard") or "").strip(),
+            "email1_hook": b.get("email1_hook"),
+            "email2_quote": b.get("email2_quote"),
+            "email2_quoted_at": b.get("email2_quoted_at"),
+            "email2_outcome": b.get("email2_outcome")}
+    contact = None
+    try:
+        with db() as conn:
+            with conn.cursor() as cur:
+                if b.get("contact_id"):
+                    cur.execute("SELECT * FROM outreach_contacts WHERE id = %s",
+                                (int(b["contact_id"]),))
+                else:
+                    cur.execute("SELECT * FROM outreach_contacts "
+                                "ORDER BY id LIMIT 1")
+                row = cur.fetchone()
+                contact = dict(row) if row else None
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e)[:120]}), 500
+    if not contact:
+        return jsonify({"ok": False, "error": "no-contacts",
+                        "message": "Load a contact first so the preview "
+                                   "has a real name and county to use."}), 400
+    try:
+        out = (_out_compose_email1(camp, contact, met_name) if kind == "email1"
+               else _out_compose_email2(camp, contact, met_name))
+    except OutreachCopyError as e:
+        return jsonify({"ok": False, "error": "copy", "message": str(e)}), 400
+    out.update({"ok": True, "to_name": contact.get("name"),
+                "to_email": contact.get("email")})
+    return jsonify(out)
 
 
 @app.post("/api/v1/outreach/import")
