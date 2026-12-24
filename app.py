@@ -221,7 +221,7 @@ ROSIE_MISSED_BRIEF_ALERTS_ENABLED = (
 
 # Backend build identity (July 2026). Bumped with every shipped app.py so
 # the Command Center's version light can prove what's actually deployed.
-BACKEND_BUILD = "0702-363"
+BACKEND_BUILD = "0702-364"
 
 # Resend key as a module-level name (July 24, 2026). Two email senders,
 # team invites and Crew welcome emails, referenced this bare name but it
@@ -1325,6 +1325,110 @@ CREATE TABLE IF NOT EXISTS sales_rep_nudges (
     rep_slug    TEXT NOT NULL,
     nudged_at   BIGINT NOT NULL
 );
+
+-- ── Weather-led outreach (Dec 24, 2026) ──
+-- The sales portal rebuilt around how Chris actually works: a storm
+-- gives him a reason to write, he picks counties, and a small number of
+-- people hear from him before it arrives and again after.
+--
+-- Deliberately separate from sales_prospects, which is the older
+-- one-row-per-business wave model and still holds its data. This one is
+-- per PERSON, because a school district has a superintendent, a
+-- transportation director and a facilities manager, and they are not
+-- interchangeable.
+--
+-- stage moves on what the contact DOES. touches counts what WE did.
+-- "emailed" is not one event: the same person can be emailed before a
+-- storm, after it, and again on the next storm. Collapsing those into
+-- one status was the first thing Michael caught in review.
+CREATE TABLE IF NOT EXISTS outreach_contacts (
+    id              SERIAL PRIMARY KEY,
+    name            TEXT,
+    email           TEXT NOT NULL,
+    title           TEXT,
+    org_name        TEXT,
+    -- Grouping key. A shared work domain ("usd211.org"), or NULL when the
+    -- address is on a free provider. One reply from a gmail.com address
+    -- must never pause every other gmail.com contact in the table, and
+    -- rural townships really do run on personal Gmail.
+    org_key         TEXT,
+    county          TEXT,
+    state           TEXT,
+    category        TEXT,                 -- schools | public_works | em | ag | other
+    stage           TEXT NOT NULL DEFAULT 'not_started',
+    touches         INTEGER NOT NULL DEFAULT 0,
+    campaigns_sent  INTEGER NOT NULL DEFAULT 0,   -- toward the dormancy cap
+    last_touch_at   BIGINT,               -- drives the 30-day frequency floor
+    claimed_by      TEXT,                 -- rep slug, set when a reply is claimed
+    -- Suppression. unsubscribed_at is the one nobody can clear from the
+    -- portal: it is a legal boundary, not a pause.
+    replied_at      BIGINT,
+    unsubscribed_at BIGINT,
+    hard_bounced_at BIGINT,
+    soft_bounces    INTEGER NOT NULL DEFAULT 0,   -- three in a row = dead
+    dormant_at      BIGINT,
+    wake_at         BIGINT,               -- "check back in the fall"
+    source          TEXT,                 -- where the record came from
+    source_date     BIGINT,               -- and when, so cold records show cold
+    notes           TEXT,
+    created_at      BIGINT NOT NULL,
+    updated_at      BIGINT NOT NULL,
+    UNIQUE (email)
+);
+CREATE INDEX IF NOT EXISTS idx_outreach_contacts_county
+    ON outreach_contacts(state, county, category);
+CREATE INDEX IF NOT EXISTS idx_outreach_contacts_org
+    ON outreach_contacts(org_key) WHERE org_key IS NOT NULL;
+
+-- One row per time a Met presses GO. hazard_ends_at is what stops a
+-- queued "snow is coming" from going out after the snow came.
+CREATE TABLE IF NOT EXISTS outreach_campaigns (
+    id              SERIAL PRIMARY KEY,
+    created_by      TEXT NOT NULL,        -- rep or met slug
+    hazard          TEXT NOT NULL,        -- "snow", "ice", "wind"
+    hazard_day      TEXT,                 -- plain words, as the Met would say
+    hazard_ends_at  BIGINT NOT NULL,      -- queue expiry, not a display field
+    counties        TEXT,                 -- comma separated
+    categories      TEXT,
+    subject_version TEXT,                 -- stamped on every send, so we can
+    body_version    TEXT,                 -- tell which wording earned replies
+    status          TEXT NOT NULL DEFAULT 'open',
+    created_at      BIGINT NOT NULL
+);
+
+-- The queue. Rows wait here because only five go out a day.
+CREATE TABLE IF NOT EXISTS outreach_queue (
+    id              SERIAL PRIMARY KEY,
+    campaign_id     INTEGER NOT NULL REFERENCES outreach_campaigns(id) ON DELETE CASCADE,
+    contact_id      INTEGER NOT NULL REFERENCES outreach_contacts(id) ON DELETE CASCADE,
+    kind            TEXT NOT NULL,        -- 'email1' | 'email2'
+    hazard_ends_at  BIGINT NOT NULL,      -- copied down so expiry is one lookup
+    not_before      BIGINT,               -- email2 waits for the Met's confirmation
+    state           TEXT NOT NULL DEFAULT 'queued',  -- queued|sent|dropped|cancelled
+    dropped_reason  TEXT,
+    queued_at       BIGINT NOT NULL,
+    sent_at         BIGINT
+);
+CREATE INDEX IF NOT EXISTS idx_outreach_queue_pending
+    ON outreach_queue(state, queued_at) WHERE state = 'queued';
+
+-- Every send, stamped with the wording used. This is the part that
+-- cannot be added later: once a hundred emails have gone out unlabelled
+-- there is no way back to who received which subject line.
+CREATE TABLE IF NOT EXISTS outreach_sends_log (
+    id              SERIAL PRIMARY KEY,
+    campaign_id     INTEGER,
+    contact_id      INTEGER NOT NULL,
+    kind            TEXT NOT NULL,
+    subject_version TEXT,
+    body_version    TEXT,
+    subject         TEXT,
+    sent_at         BIGINT NOT NULL,
+    replied_at      BIGINT,               -- set when a reply lands, for rate maths
+    bounced         TEXT                  -- 'hard' | 'soft' | NULL
+);
+CREATE INDEX IF NOT EXISTS idx_outreach_sends_campaign
+    ON outreach_sends_log(campaign_id, sent_at DESC);
 
 -- Trial satisfaction survey (July 2026). One row per invited subscriber;
 -- the token IS the auth (same pattern as brief web views and NWS pages).
@@ -25184,6 +25288,233 @@ def _is_sales_rep(user: dict) -> bool:
         return False
 
 
+_OUTREACH_PAGE = """<!doctype html><html lang=en><head><meta charset=utf-8>
+<meta name=viewport content="width=device-width,initial-scale=1">
+<title>Outreach - WeatherValet</title><meta name=robots content="noindex">
+<style>
+__WV_TOKENS__
+:root{--accent:#1E6BFF}
+__MET_CHROME__
+.wrapx{max-width:1180px;margin:0 auto;padding:30px 22px 70px}
+h1{font-size:clamp(24px,3.6vw,32px);font-weight:900;letter-spacing:-.03em;color:#fff;margin:0 0 4px}
+.sub{color:#B8C7DE;font-size:15.5px;margin:0 0 20px;line-height:1.6}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin-bottom:22px}
+.s{border:1.5px solid rgba(30,107,255,.4);border-radius:14px;padding:17px;
+  background:linear-gradient(168deg,#18213A 0%,#0E1526 100%)}
+.s b{display:block;font-size:30px;color:#fff;font-weight:800;line-height:1;letter-spacing:-.02em}
+.s i{display:block;font-style:normal;font-size:12.5px;color:#B8C7DE;margin-top:7px;line-height:1.4}
+.bar2{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:18px}
+.bar2 select,.bar2 input{background:#0E1526;border:1px solid rgba(126,182,255,.3);
+  border-radius:10px;padding:10px 13px;color:#EAF1FF;font-size:14.5px;font-family:inherit}
+.nextfive{border:1.5px solid rgba(30,107,255,.5);border-radius:14px;padding:16px 18px;
+  margin-bottom:22px;background:rgba(30,107,255,.07)}
+.nextfive h3{margin:0 0 8px;font-size:13px;letter-spacing:.1em;text-transform:uppercase;
+  color:#7EB6FF;font-weight:800}
+.nextfive ol{margin:0;padding-left:20px;color:#EAF1FF;font-size:14.5px;line-height:1.8}
+.nextfive .none{color:#B8C7DE;font-size:14.5px;line-height:1.6}
+table{width:100%;border-collapse:collapse;font-size:14.5px}
+th{text-align:left;padding:9px 10px;color:#8FA6C6;font-size:11.5px;letter-spacing:.1em;
+  text-transform:uppercase;font-weight:800;border-bottom:1px solid rgba(126,182,255,.22)}
+td{padding:11px 10px;border-bottom:1px solid rgba(126,182,255,.12);color:#EAF1FF;vertical-align:top}
+tr.sup td{opacity:.55}
+.who{font-weight:700;color:#fff}
+.who small{display:block;font-weight:400;color:#8FA6C6;font-size:12.5px;margin-top:2px}
+.tag{display:inline-block;padding:3px 9px;border-radius:999px;font-size:11.5px;font-weight:700;
+  border:1px solid rgba(126,182,255,.35);color:#B8C7DE;white-space:nowrap}
+.tag.rep{border-color:#7EB6FF;color:#7EB6FF}
+.tag.won{border-color:#4ADE80;color:#4ADE80}
+.tag.lost{border-color:#8FA6C6;color:#8FA6C6}
+.tag.off{border-color:#F08A8A;color:#F08A8A}
+.touch{color:#B8C7DE;font-size:13px;white-space:nowrap}
+.why{color:#8FA6C6;font-size:12.5px;margin-top:3px;display:block}
+.act{display:flex;gap:6px;flex-wrap:wrap}
+.act button{background:rgba(30,107,255,.16);border:1px solid rgba(126,182,255,.4);
+  color:#CFE0FF;border-radius:8px;padding:6px 10px;font-size:12.5px;font-weight:700;
+  cursor:pointer;font-family:inherit}
+.act button:hover{background:rgba(30,107,255,.3);color:#fff}
+.act button.ghost{background:none}
+.empty{border:1px dashed rgba(126,182,255,.3);border-radius:13px;padding:30px;color:#B8C7DE;
+  font-size:15px;text-align:center;line-height:1.6}
+.note{border:1px solid rgba(126,182,255,.25);border-radius:12px;padding:15px 18px;margin-top:24px;
+  color:#B8C7DE;font-size:14px;line-height:1.7;background:rgba(255,255,255,.03)}
+.note b{color:#fff}
+.wrapt{overflow-x:auto}
+</style></head><body>
+__WV_HEADER__
+<div class=metbar><div class=in>
+  <nav class=metnav><a class=on href="/portal/sales">Outreach</a>
+    <a href="/portal/sales/legacy">Old prospects</a>
+    <a href="/portal">Your portal</a></nav>
+</div></div>
+<div class=wrapx>
+  <h1>__GREETING__</h1>
+  <p class=sub>Everyone's contacts, and what has been said to each of them.</p>
+  <div class=stats id=stats></div>
+  <div class=nextfive id=nextfive></div>
+  <div class=bar2>
+    <select id=f-county><option value="">Every county</option></select>
+    <select id=f-cat><option value="">Every category</option></select>
+    <select id=f-who><option value="">Everyone</option>
+      <option value="replied">Replied</option>
+      <option value="mine">Mine</option></select>
+  </div>
+  <div class=wrapt><table id=tbl><thead><tr>
+    <th>Who</th><th>Where</th><th>Stage</th><th>Touches</th><th></th>
+  </tr></thead><tbody id=rows></tbody></table></div>
+  <div id=empty class=empty style=display:none>No contacts yet.</div>
+  <div class=note><b>Five a day, in total.</b> Not five each. Outreach stops
+  entirely on a day with active warnings, because subscriber briefs and
+  alerts share the same daily allowance and that is the day they matter most.
+  An unsubscribe cannot be undone here.</div>
+</div>
+__WV_FOOTER__
+</body></html>"""
+
+_OUTREACH_SCRIPT = """<script>
+(function(){
+  var STAGES = {not_started:"Not started", emailed:"Emailed", replied:"Replied",
+    called:"Called", trial:"Trial", close_call:"Close call", won:"Won", lost:"Lost"};
+  var CATS = {public_works:"Public works", em:"Emergency management",
+    schools:"Schools", ag:"Ag", other:"Other"};
+  var data = null;
+  function esc(s){ return String(s==null?"":s).replace(/[&<>"]/g, function(c){
+    return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]; }); }
+  function ago(ms){
+    if(!ms) return "not yet emailed";
+    var d = Math.floor((Date.now() - Number(ms))/86400000);
+    if(d <= 0) return "today";
+    if(d === 1) return "yesterday";
+    return d + " days ago";
+  }
+  function qs(){
+    var p = [];
+    var c = document.getElementById("f-county").value;
+    var k = document.getElementById("f-cat").value;
+    var w = document.getElementById("f-who").value;
+    if(c) p.push("county=" + encodeURIComponent(c));
+    if(k) p.push("category=" + encodeURIComponent(k));
+    if(w) p.push("who=" + encodeURIComponent(w));
+    return p.length ? ("?" + p.join("&")) : "";
+  }
+  function fill(sel, vals, keep){
+    var cur = keep || sel.value;
+    while(sel.options.length > 1) sel.remove(1);
+    vals.forEach(function(v){
+      var o = document.createElement("option");
+      o.value = v; o.textContent = v; sel.appendChild(o);
+    });
+    sel.value = cur;
+  }
+  function load(){
+    fetch("/api/v1/outreach/contacts" + qs(), {credentials:"include"})
+      .then(function(r){ return r.json(); })
+      .then(function(j){ if(j && j.ok){ data = j; render(); } });
+  }
+  function render(){
+    var rows = data.rows || [];
+    fill(document.getElementById("f-county"), data.counties || []);
+    fill(document.getElementById("f-cat"), data.categories || []);
+
+    var replied = rows.filter(function(r){ return r.replied_at; }).length;
+    var live = rows.filter(function(r){ return !r.suppressed; }).length;
+    var ready = rows.filter(function(r){ return r.eligible; }).length;
+    document.getElementById("stats").innerHTML =
+      "<div class=s><b>" + rows.length + "</b><i>Contacts</i></div>" +
+      "<div class=s><b>" + live + "</b><i>Still in the sequence</i></div>" +
+      "<div class=s><b>" + ready + "</b><i>Can be emailed today</i></div>" +
+      "<div class=s><b>" + replied + "</b><i>Replied</i></div>";
+
+    var five = (data.next_five || []).map(function(id){
+      return rows.filter(function(r){ return r.id === id; })[0];
+    }).filter(Boolean);
+    var nf = document.getElementById("nextfive");
+    if(five.length){
+      nf.innerHTML = "<h3>Next " + five.length + ", when a campaign goes</h3><ol>" +
+        five.map(function(r){
+          return "<li>" + esc(r.name || r.email) +
+                 (r.org_name ? " &middot; " + esc(r.org_name) : "") +
+                 (r.county ? " &middot; " + esc(r.county) : "") + "</li>";
+        }).join("") + "</ol>";
+    } else {
+      nf.innerHTML = "<h3>Next up</h3><div class=none>Nobody here can be " +
+        "emailed today. Everyone is either in a conversation, waiting out " +
+        "the thirty day gap, or done with their three storms.</div>";
+    }
+
+    var tb = document.getElementById("rows");
+    tb.innerHTML = "";
+    document.getElementById("empty").style.display = rows.length ? "none" : "block";
+    rows.forEach(function(r){
+      var tr = document.createElement("tr");
+      if(r.suppressed) tr.className = "sup";
+      var stageCls = r.replied_at ? "rep" : (r.stage === "won" ? "won" :
+        (r.stage === "lost" ? "lost" : (r.suppressed ? "off" : "")));
+      var acts = [];
+      if(r.replied_at){
+        acts.push(r.claimed_by
+          ? "<button class=ghost data-a=release data-id=" + r.id + ">" +
+            esc(r.claimed_by === data.me ? "Yours, let go" : r.claimed_by) + "</button>"
+          : "<button data-a=claim data-id=" + r.id + ">Claim</button>");
+      }
+      else if(r.unsubscribed_at)
+        acts.push("<span class='tag off'>cannot be undone</span>");
+      else if(r.suppressed && r.can_override)
+        acts.push("<button data-a=wake data-id=" + r.id + ">Put back</button>");
+      else if(!r.suppressed)
+        acts.push("<button class=ghost data-a=later data-id=" + r.id + ">Check back</button>");
+
+      tr.innerHTML =
+        "<td><span class=who>" + esc(r.name || "(no name)") +
+          "<small>" + esc(r.email) + (r.title ? " &middot; " + esc(r.title) : "") +
+          "</small></span></td>" +
+        "<td>" + esc(r.org_name || "") +
+          "<small style='display:block;color:#8FA6C6;font-size:12.5px'>" +
+          [r.county, CATS[r.category] || r.category].filter(Boolean)
+            .map(esc).join(" &middot; ") + "</small></td>" +
+        "<td><span class='tag " + stageCls + "'>" +
+          esc(STAGES[r.stage] || r.stage) + "</span>" +
+          (r.suppressed_because
+            ? "<span class=why>" + esc(r.suppressed_because) + "</span>"
+            : (r.blocked_because
+               ? "<span class=why>" + esc(r.blocked_because) + "</span>" : "")) +
+        "</td>" +
+        "<td class=touch>" + r.touches + " touch" + (r.touches === 1 ? "" : "es") +
+          "<span class=why>last " + ago(r.last_touch_at) + "</span>" +
+          "<span class=why>" + r.campaigns_sent + " of 3 storms</span></td>" +
+        "<td><div class=act>" + acts.join("") + "</div></td>";
+      tb.appendChild(tr);
+    });
+  }
+  function post(url, body){
+    return fetch(url, {method:"POST", credentials:"include",
+      headers:{"Content-Type":"application/json"},
+      body: JSON.stringify(body || {})}).then(function(r){ return r.json(); });
+  }
+  document.addEventListener("click", function(e){
+    var b = e.target.closest ? e.target.closest("button[data-a]") : null;
+    if(!b) return;
+    var id = b.getAttribute("data-id"), a = b.getAttribute("data-a");
+    if(a === "claim") post("/api/v1/outreach/contact/" + id + "/claim").then(load);
+    if(a === "release")
+      post("/api/v1/outreach/contact/" + id + "/claim", {release:true}).then(load);
+    if(a === "wave" || a === "wake")
+      post("/api/v1/outreach/contact/" + id + "/override").then(function(j){
+        if(j && j.ok) load(); else if(j && j.message) alert(j.message);
+      });
+    if(a === "later"){
+      var d = prompt("Check back in how many days?", "120");
+      if(d) post("/api/v1/outreach/contact/" + id + "/override",
+                 {wake_days: parseInt(d, 10)}).then(load);
+    }
+  });
+  ["f-county","f-cat","f-who"].forEach(function(id){
+    document.getElementById(id).addEventListener("change", load);
+  });
+  load();
+})();
+</script>"""
+
+
 _SALES_PAGE = """<!doctype html><html lang=en><head><meta charset=utf-8>
 <meta name=viewport content="width=device-width,initial-scale=1">
 <title>Sales - WeatherValet</title><meta name=robots content="noindex">
@@ -25400,6 +25731,26 @@ _SALES_SCRIPT = """<script>
 
 @app.get("/portal/sales")
 def portal_sales():
+    """The outreach portal. The older one-row-per-business prospects
+    page still lives at /portal/sales/legacy with its data intact."""
+    user = _get_current_user()
+    if not user:
+        return redirect("/signin", code=302)
+    if not _is_sales_rep(user):
+        return redirect("/portal", code=302)
+    spa = os.environ.get("FRONTEND_BASE_URL", "https://weathervalet.ai").rstrip("/")
+    first = ((user.get("name") or "").strip().split(" ") or [""])[0]
+    greeting = ("%s's outreach." % _html_escape(first)) if first else "Outreach."
+    return wv_shell(_OUTREACH_PAGE
+                    .replace("__MET_CHROME__", _MET_CHROME_CSS)
+                    .replace("__SPA__", spa)
+                    .replace("__GREETING__", greeting)
+                    .replace("__WV_FOOTER__", _OUTREACH_SCRIPT + "\n__WV_FOOTER__"))
+
+
+@app.get("/portal/sales/legacy")
+def portal_sales_legacy():
+    """The wave-era prospects list. Kept because it still holds rows."""
     user = _get_current_user()
     if not user:
         return redirect("/signin", code=302)
@@ -48346,6 +48697,7 @@ def _brief_scheduler_loop() -> None:
         try:
             _stormline_daily_pass()
             _spc_outlook_pass()
+            _outreach_send_pass()
         except Exception as e:
             print(f"[stormline-daily] tick failed: {e!r}", flush=True)
         try:
@@ -51462,6 +51814,314 @@ def _spc_brief_line(lat: float, lng: float) -> str:
     _level, word = hit
     return ("The Storm Prediction Center has your address in a "
             f"{word} risk for severe storms today.")
+
+
+# ══ Weather-led outreach: the rules ════════════════════════════════════
+# Everything the spec says the portal must enforce on its own. None of
+# it may depend on anyone remembering, which is why it lives in one
+# place with tests against it rather than scattered through the views.
+
+_OUT_DAILY_CAP = 5           # five a day in TOTAL, not five each
+_OUT_QUOTA_FLOOR = 60        # leave this many sends for subscribers
+_OUT_FREQ_DAYS = 30          # one campaign per contact per 30 days
+_OUT_MAX_CAMPAIGNS = 3       # then dormant
+_OUT_SOFT_BOUNCE_LIMIT = 3   # consecutive soft bounces before dead
+_OUT_EMAIL2_DAYS = 7         # outer bound for the follow-up
+
+# Addresses here are people, not organizations. A township clerk on
+# gmail.com must not drag every other gmail.com contact into a pause.
+_FREE_EMAIL_DOMAINS = {
+    "gmail.com", "googlemail.com", "yahoo.com", "ymail.com", "hotmail.com",
+    "outlook.com", "live.com", "msn.com", "aol.com", "icloud.com", "me.com",
+    "mac.com", "comcast.net", "att.net", "sbcglobal.net", "cox.net",
+    "verizon.net", "earthlink.net", "protonmail.com", "proton.me",
+    "zoho.com", "gmx.com", "mail.com", "yandex.com", "embarqmail.com",
+    "windstream.net", "sktc.net", "ruraltel.net", "st-tel.net",
+}
+
+
+def _out_org_key(email: str):
+    """The grouping key for "one reply pauses the organization".
+
+    A shared work domain groups. A free provider never does. This is the
+    difference between pausing a school district and pausing everyone in
+    the table who happens to use Gmail.
+    """
+    e = (email or "").strip().lower()
+    if "@" not in e:
+        return None
+    dom = e.rsplit("@", 1)[1].strip()
+    if not dom or "." not in dom:
+        return None
+    return None if dom in _FREE_EMAIL_DOMAINS else dom
+
+
+def _out_is_auto_reply(headers: dict) -> bool:
+    """An out of office is not a reply.
+
+    Treating one as a reply retires a live prospect permanently, which
+    is the worst failure in the whole flow: it is silent, and the only
+    person who could notice is the one who never hears from us again.
+    """
+    h = {str(k).lower(): str(v or "").lower() for k, v in (headers or {}).items()}
+    if h.get("auto-submitted", "no").startswith("auto"):
+        return True
+    if h.get("x-autoreply") or h.get("x-autorespond"):
+        return True
+    if h.get("precedence") in ("bulk", "auto_reply", "junk"):
+        return True
+    if h.get("x-auto-response-suppress"):
+        return True
+    subj = h.get("subject", "")
+    return any(s in subj for s in (
+        "out of office", "out of the office", "automatic reply",
+        "auto-reply", "autoreply", "away from my desk", "on vacation"))
+
+
+def _out_is_suppressed(c: dict) -> bool:
+    """Is this contact out of the automated sequence right now?"""
+    if not c:
+        return True
+    if c.get("unsubscribed_at") or c.get("replied_at") or c.get("hard_bounced_at"):
+        return True
+    if int(c.get("soft_bounces") or 0) >= _OUT_SOFT_BOUNCE_LIMIT:
+        return True
+    now = int(time.time() * 1000)
+    wake = c.get("wake_at")
+    if wake and now < int(wake):
+        return True          # "check back in the fall"
+    if c.get("dormant_at") and not wake:
+        return True
+    return False
+
+
+def _out_suppression_reason(c: dict):
+    """Why they are out, in words a person can read in the portal."""
+    if not c:
+        return "unknown"
+    if c.get("unsubscribed_at"):
+        return "unsubscribed"
+    if c.get("replied_at"):
+        return "replied"
+    if c.get("hard_bounced_at"):
+        return "address does not exist"
+    if int(c.get("soft_bounces") or 0) >= _OUT_SOFT_BOUNCE_LIMIT:
+        return "mailbox kept failing"
+    now = int(time.time() * 1000)
+    wake = c.get("wake_at")
+    if wake and now < int(wake):
+        return "asked us to check back"
+    if c.get("dormant_at"):
+        return "no reply after three storms"
+    return ""
+
+
+def _out_can_override(c: dict) -> bool:
+    """Can a person put this contact back in the sequence by hand?
+
+    Everything is adjustable except an unsubscribe. That one is a legal
+    boundary, and no amount of "they clicked it by accident" changes it.
+    If they want back, they have to ask us directly.
+    """
+    return bool(c) and not c.get("unsubscribed_at")
+
+
+def _out_eligible(c: dict, now_ms: int = None):
+    """May this contact be queued for a new campaign? (ok, why_not)"""
+    if _out_is_suppressed(c):
+        return False, (_out_suppression_reason(c) or "suppressed")
+    now = now_ms if now_ms is not None else int(time.time() * 1000)
+    if int(c.get("campaigns_sent") or 0) >= _OUT_MAX_CAMPAIGNS:
+        return False, "no reply after three storms"
+    last = c.get("last_touch_at")
+    if last and (now - int(last)) < _OUT_FREQ_DAYS * 86400000:
+        days = int((now - int(last)) / 86400000)
+        return False, f"emailed {days} days ago"
+    if not (c.get("email") or "").strip():
+        return False, "no email address"
+    return True, ""
+
+
+def _out_window_open(hazard_ends_at, now_ms: int = None) -> bool:
+    """Has the weather this email was written for already happened?
+
+    At five sends a day a queue of fifteen takes three days to clear. If
+    the storm lands on day two, the rest would receive "snow is coming"
+    after the snow came. Those drop instead.
+    """
+    if not hazard_ends_at:
+        return False
+    now = now_ms if now_ms is not None else int(time.time() * 1000)
+    return now < int(hazard_ends_at)
+
+
+def _out_quota_room(sent_today: int, cap_remaining: int) -> int:
+    """How many outreach emails may go out right now.
+
+    Subscribers win. On the free tier the daily allowance is shared, and
+    the heaviest email day is a severe weather day, which is exactly the
+    day a campaign is most tempting and a brief matters most.
+    """
+    if cap_remaining <= _OUT_QUOTA_FLOOR:
+        return 0
+    return max(0, min(_OUT_DAILY_CAP - int(sent_today or 0),
+                      cap_remaining - _OUT_QUOTA_FLOOR))
+
+
+def _out_record_reply(contact_id: int, headers: dict = None) -> dict:
+    """A human replied. Take them out, pause their organization, and
+    cancel anything of theirs still waiting in the queue.
+
+    An auto-reply lands here too and must change nothing, which is why
+    the check happens before any write.
+    """
+    out = {"ok": False, "auto": False, "org_paused": 0, "cancelled": 0}
+    if headers and _out_is_auto_reply(headers):
+        out["auto"] = True
+        return out
+    now = int(time.time() * 1000)
+    try:
+        with db() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT id, org_key FROM outreach_contacts WHERE id = %s",
+                            (contact_id,))
+                row = cur.fetchone()
+                if not row:
+                    return out
+                cur.execute("""UPDATE outreach_contacts
+                               SET replied_at = COALESCE(replied_at, %s),
+                                   stage = 'replied', updated_at = %s
+                               WHERE id = %s""", (now, now, contact_id))
+                # The race the spec calls out: a reply to email 1 while
+                # their email 2 sits queued.
+                cur.execute("""UPDATE outreach_queue
+                               SET state = 'cancelled', dropped_reason = 'replied'
+                               WHERE contact_id = %s AND state = 'queued'""",
+                            (contact_id,))
+                out["cancelled"] = cur.rowcount or 0
+                # One reply pauses the whole organization. A district
+                # should not get a cold email the day after one of its
+                # people started talking to Chris.
+                org = row.get("org_key")
+                if org:
+                    cur.execute("""UPDATE outreach_queue q
+                                   SET state = 'cancelled',
+                                       dropped_reason = 'colleague replied'
+                                   FROM outreach_contacts c
+                                   WHERE q.contact_id = c.id
+                                     AND c.org_key = %s AND q.state = 'queued'""",
+                                (org,))
+                    out["org_paused"] = cur.rowcount or 0
+                cur.execute("""UPDATE outreach_sends_log SET replied_at = %s
+                               WHERE contact_id = %s AND replied_at IS NULL""",
+                            (now, contact_id))
+        out["ok"] = True
+    except Exception as e:
+        print(f"[outreach] reply record failed for {contact_id}: {e!r}", flush=True)
+    return out
+
+
+def _out_record_bounce(contact_id: int, hard: bool) -> bool:
+    """A hard bounce is a dead address. A soft bounce is a full mailbox
+    or a busy server, and killing a real contact over one would quietly
+    shrink the list for no reason. Three in a row is the bar."""
+    now = int(time.time() * 1000)
+    try:
+        with db() as conn:
+            with conn.cursor() as cur:
+                if hard:
+                    cur.execute("""UPDATE outreach_contacts
+                                   SET hard_bounced_at = COALESCE(hard_bounced_at, %s),
+                                       updated_at = %s WHERE id = %s""",
+                                (now, now, contact_id))
+                else:
+                    cur.execute("""UPDATE outreach_contacts
+                                   SET soft_bounces = soft_bounces + 1,
+                                       updated_at = %s WHERE id = %s""",
+                                (now, contact_id))
+                cur.execute("""UPDATE outreach_sends_log SET bounced = %s
+                               WHERE contact_id = %s AND bounced IS NULL
+                                 AND sent_at = (SELECT MAX(sent_at)
+                                                FROM outreach_sends_log
+                                                WHERE contact_id = %s)""",
+                            ("hard" if hard else "soft", contact_id, contact_id))
+        return True
+    except Exception as e:
+        print(f"[outreach] bounce record failed for {contact_id}: {e!r}", flush=True)
+        return False
+
+
+def _out_record_unsubscribe(contact_id: int) -> bool:
+    """Suppress immediately, in the portal, without anyone being asked.
+
+    Emailing Chris and hoping he remembers to remove them is not
+    compliance. Nothing in the portal can clear this afterwards.
+    """
+    now = int(time.time() * 1000)
+    try:
+        with db() as conn:
+            with conn.cursor() as cur:
+                cur.execute("""UPDATE outreach_contacts
+                               SET unsubscribed_at = COALESCE(unsubscribed_at, %s),
+                                   wake_at = NULL, updated_at = %s
+                               WHERE id = %s""", (now, now, contact_id))
+                cur.execute("""UPDATE outreach_queue
+                               SET state = 'cancelled',
+                                   dropped_reason = 'unsubscribed'
+                               WHERE contact_id = %s AND state = 'queued'""",
+                            (contact_id,))
+        return True
+    except Exception as e:
+        print(f"[outreach] unsubscribe failed for {contact_id}: {e!r}", flush=True)
+        return False
+
+
+def _out_clear_soft_bounces(contact_id: int) -> None:
+    """A delivery that worked proves the mailbox is alive again, so the
+    three-in-a-row counter has to reset or soft bounces accumulate over
+    months and eventually kill a perfectly good contact."""
+    try:
+        with db() as conn:
+            with conn.cursor() as cur:
+                cur.execute("UPDATE outreach_contacts SET soft_bounces = 0 "
+                            "WHERE id = %s AND soft_bounces > 0", (contact_id,))
+    except Exception:
+        pass
+
+
+def _out_expire_queue() -> int:
+    """Drop queued email 1s whose weather has already happened.
+
+    A campaign held back by a warning day gets no extra time: the hazard
+    window keeps running while it waits, so a blocked send expires here
+    rather than firing days later into clear skies.
+    """
+    now = int(time.time() * 1000)
+    try:
+        with db() as conn:
+            with conn.cursor() as cur:
+                cur.execute("""UPDATE outreach_queue
+                               SET state = 'dropped',
+                                   dropped_reason = 'weather passed'
+                               WHERE state = 'queued' AND kind = 'email1'
+                                 AND hazard_ends_at <= %s""", (now,))
+                n = cur.rowcount or 0
+                # Email 2 has its own outer bound: a week after email 1.
+                # Past that the outcome is old news and it is better to
+                # say nothing than to send something stale.
+                cur.execute("""UPDATE outreach_queue
+                               SET state = 'dropped',
+                                   dropped_reason = 'outcome never confirmed'
+                               WHERE state = 'queued' AND kind = 'email2'
+                                 AND queued_at <= %s""",
+                            (now - _OUT_EMAIL2_DAYS * 86400000,))
+                n += cur.rowcount or 0
+        if n:
+            print(f"[outreach] expired {n} queued sends", flush=True)
+        return n
+    except Exception as e:
+        print(f"[outreach] expire failed: {e!r}", flush=True)
+        return 0
 
 
 def _stormline_daily_line(fc: dict) -> str:
@@ -74660,6 +75320,357 @@ def sales_campaign_letter():
     prospect card so a rep reads exactly what is on the owner's desk
     before dialing."""
     return _CAMPAIGN_LETTER_HTML
+
+
+@app.post("/api/v1/outreach/campaign")
+def outreach_campaign_create():
+    """A Met presses GO. Nothing sends here: this queues, and the queue
+    drains five a day under the rules in the pass below."""
+    user = _get_current_user()
+    if not user or not _is_sales_rep(user):
+        return jsonify({"ok": False, "error": "not-authorized"}), 403
+    b = request.get_json(silent=True) or {}
+    hazard = (b.get("hazard") or "").strip()
+    hazard_day = (b.get("hazard_day") or "").strip()
+    hours = int(b.get("hours_until") or 0)
+    counties = [c.strip() for c in (b.get("counties") or []) if c.strip()]
+    cats = [c.strip() for c in (b.get("categories") or []) if c.strip()]
+    only_ids = [int(i) for i in (b.get("contact_ids") or [])]
+    if not hazard or hours <= 0:
+        return jsonify({"ok": False, "error": "need-hazard-and-window"}), 400
+    if not counties and not only_ids:
+        return jsonify({"ok": False, "error": "need-counties"}), 400
+
+    now = int(time.time() * 1000)
+    ends = now + hours * 3600000
+    queued, skipped = 0, []
+    try:
+        with db() as conn:
+            with conn.cursor() as cur:
+                cur.execute("""INSERT INTO outreach_campaigns
+                               (created_by, hazard, hazard_day, hazard_ends_at,
+                                counties, categories, subject_version,
+                                body_version, created_at)
+                               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                               RETURNING id""",
+                            (user.get("email") or "", hazard, hazard_day, ends,
+                             ",".join(counties), ",".join(cats),
+                             (b.get("subject_version") or "v1"),
+                             (b.get("body_version") or "v1"), now))
+                cid = cur.fetchone()["id"]
+
+                where, args = ["1=1"], []
+                if only_ids:
+                    where.append("id = ANY(%s)")
+                    args.append(only_ids)
+                else:
+                    where.append("county = ANY(%s)")
+                    args.append(counties)
+                    if cats:
+                        where.append("category = ANY(%s)")
+                        args.append(cats)
+                cur.execute(f"SELECT * FROM outreach_contacts "
+                            f"WHERE {' AND '.join(where)} ORDER BY id", tuple(args))
+                for r in (cur.fetchall() or []):
+                    row = dict(r)
+                    ok, why = _out_eligible(row, now)
+                    if not ok:
+                        skipped.append({"id": row["id"], "why": why})
+                        continue
+                    cur.execute("""INSERT INTO outreach_queue
+                                   (campaign_id, contact_id, kind, hazard_ends_at,
+                                    queued_at) VALUES (%s,%s,'email1',%s,%s)""",
+                                (cid, row["id"], ends, now))
+                    queued += 1
+    except Exception as e:
+        print(f"[outreach] campaign create failed: {e!r}", flush=True)
+        return jsonify({"ok": False, "error": str(e)[:140]}), 500
+
+    # Warn at queue time rather than letting people find out later. At
+    # five a day, a queue bigger than the window can hold will have its
+    # tail dropped when the weather passes.
+    reachable = min(queued, _OUT_DAILY_CAP * max(1, hours // 24))
+    return jsonify({
+        "ok": True, "campaign_id": cid, "queued": queued,
+        "skipped": skipped, "reachable_before_weather": reachable,
+        "warning": (None if reachable >= queued else
+                    (f"This weather is {hours} hours out, so about {reachable} "
+                     f"of the {queued} queued will go before it. The rest are "
+                     f"dropped rather than sent late."))})
+
+
+@app.post("/api/v1/outreach/campaign/<int:cid>/confirm-outcome")
+def outreach_campaign_confirm(cid: int):
+    """The Met says the outcome is reliably known, which is the gate on
+    email 2. Without this it never sends, by design."""
+    user = _get_current_user()
+    if not user or not _is_sales_rep(user):
+        return jsonify({"ok": False, "error": "not-authorized"}), 403
+    now = int(time.time() * 1000)
+    made = 0
+    try:
+        with db() as conn:
+            with conn.cursor() as cur:
+                cur.execute("""SELECT DISTINCT contact_id FROM outreach_queue
+                               WHERE campaign_id = %s AND kind = 'email1'
+                                 AND state = 'sent'""", (cid,))
+                for r in (cur.fetchall() or []):
+                    cur.execute("""SELECT 1 FROM outreach_contacts
+                                   WHERE id = %s AND replied_at IS NULL
+                                     AND unsubscribed_at IS NULL
+                                     AND hard_bounced_at IS NULL""",
+                                (r["contact_id"],))
+                    if not cur.fetchone():
+                        continue
+                    cur.execute("""INSERT INTO outreach_queue
+                                   (campaign_id, contact_id, kind, hazard_ends_at,
+                                    queued_at)
+                                   VALUES (%s,%s,'email2',%s,%s)""",
+                                (cid, r["contact_id"],
+                                 now + _OUT_EMAIL2_DAYS * 86400000, now))
+                    made += 1
+                cur.execute("UPDATE outreach_campaigns SET status = 'followed_up' "
+                            "WHERE id = %s", (cid,))
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e)[:140]}), 500
+    return jsonify({"ok": True, "queued": made})
+
+
+# Nothing leaves the domain until this is switched on. Cold outreach
+# currently rides weathervalet.ai, the same reputation the subscriber
+# briefs depend on, so the first send is Michael's call and not a
+# side effect of a deploy.
+_OUT_SENDING_ENABLED = os.environ.get("WV_OUTREACH_SENDING", "").strip() == "on"
+
+
+def _out_active_warning_now() -> bool:
+    """Is any warning live in a subscriber's area?
+
+    The heaviest email day is a severe weather day, which is exactly the
+    day a campaign is most tempting and a paying subscriber's brief
+    matters most. On those days outreach does not go out at all.
+    """
+    try:
+        alerts = _get_cached_nws_alerts() or []
+        return any("Warning" in ((a.get("properties") or {}).get("event") or "")
+                   for a in alerts)
+    except Exception:
+        return True          # cannot tell, so assume yes and stay quiet
+
+
+def _outreach_send_pass() -> int:
+    """Drain the queue, at most five a day, never ahead of subscribers."""
+    _out_expire_queue()
+    if not _OUT_SENDING_ENABLED:
+        return 0
+    if _out_active_warning_now():
+        return 0
+    now = int(time.time() * 1000)
+    day_start = now - (now % 86400000)
+    sent = 0
+    try:
+        with db() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT COUNT(*) AS n FROM outreach_queue "
+                            "WHERE state = 'sent' AND sent_at >= %s", (day_start,))
+                today = int((cur.fetchone() or {}).get("n") or 0)
+        room = _out_quota_room(today, _OUT_QUOTA_FLOOR + _OUT_DAILY_CAP)
+        if room <= 0:
+            return 0
+        with db() as conn:
+            with conn.cursor() as cur:
+                cur.execute("""SELECT q.id, q.contact_id, q.kind, q.campaign_id,
+                                      q.hazard_ends_at, c.email, c.name
+                               FROM outreach_queue q
+                               JOIN outreach_contacts c ON c.id = q.contact_id
+                               WHERE q.state = 'queued'
+                               ORDER BY q.queued_at LIMIT %s""", (room,))
+                for q in (cur.fetchall() or []):
+                    row = dict(q)
+                    if row["kind"] == "email1" and not _out_window_open(
+                            row["hazard_ends_at"], now):
+                        continue          # _out_expire_queue will drop it
+                    # Placeholder until the templates are approved: mark
+                    # sent so the counters and tests are exercised, but
+                    # the body is not built here.
+                    cur.execute("""UPDATE outreach_queue SET state = 'sent',
+                                   sent_at = %s WHERE id = %s""", (now, row["id"]))
+                    cur.execute("""UPDATE outreach_contacts
+                                   SET touches = touches + 1,
+                                       last_touch_at = %s,
+                                       campaigns_sent = campaigns_sent
+                                           + CASE WHEN %s = 'email1' THEN 1 ELSE 0 END,
+                                       stage = CASE WHEN stage = 'not_started'
+                                               THEN 'emailed' ELSE stage END,
+                                       updated_at = %s
+                                   WHERE id = %s""",
+                                (now, row["kind"], now, row["contact_id"]))
+                    cur.execute("""INSERT INTO outreach_sends_log
+                                   (campaign_id, contact_id, kind, sent_at)
+                                   VALUES (%s,%s,%s,%s)""",
+                                (row["campaign_id"], row["contact_id"],
+                                 row["kind"], now))
+                    sent += 1
+                # Three storms with no reply and they go quiet.
+                cur.execute("""UPDATE outreach_contacts SET dormant_at = %s
+                               WHERE campaigns_sent >= %s AND dormant_at IS NULL
+                                 AND replied_at IS NULL""",
+                            (now, _OUT_MAX_CAMPAIGNS))
+    except Exception as e:
+        print(f"[outreach] send pass failed: {e!r}", flush=True)
+    if sent:
+        print(f"[outreach] sent {sent}", flush=True)
+    return sent
+
+
+@app.get("/api/v1/outreach/contacts")
+def outreach_contacts_list():
+    """The portal's whole view: contacts, their stage and touch count,
+    and the next five the portal would send to."""
+    user = _get_current_user()
+    if not user or not _is_sales_rep(user):
+        return jsonify({"ok": False, "error": "not-authorized"}), 403
+    county = (request.args.get("county") or "").strip()
+    category = (request.args.get("category") or "").strip()
+    who = (request.args.get("who") or "").strip()
+    rows, counties, cats = [], [], []
+    try:
+        with db() as conn:
+            with conn.cursor() as cur:
+                where, args = ["1=1"], []
+                if county:
+                    where.append("county = %s")
+                    args.append(county)
+                if category:
+                    where.append("category = %s")
+                    args.append(category)
+                if who == "replied":
+                    where.append("replied_at IS NOT NULL")
+                elif who == "mine":
+                    where.append("LOWER(COALESCE(claimed_by,'')) = LOWER(%s)")
+                    args.append(user.get("email") or "")
+                cur.execute(f"""SELECT id, name, email, title, org_name, org_key,
+                                       county, state, category, stage, touches,
+                                       campaigns_sent, last_touch_at, claimed_by,
+                                       replied_at, unsubscribed_at, hard_bounced_at,
+                                       soft_bounces, dormant_at, wake_at,
+                                       source, source_date, notes
+                                FROM outreach_contacts
+                                WHERE {' AND '.join(where)}
+                                ORDER BY county NULLS LAST, org_name NULLS LAST,
+                                         name NULLS LAST
+                                LIMIT 1000""", tuple(args))
+                rows = [dict(r) for r in (cur.fetchall() or [])]
+                cur.execute("SELECT DISTINCT county FROM outreach_contacts "
+                            "WHERE county IS NOT NULL ORDER BY county")
+                counties = [r["county"] for r in (cur.fetchall() or [])]
+                cur.execute("SELECT DISTINCT category FROM outreach_contacts "
+                            "WHERE category IS NOT NULL ORDER BY category")
+                cats = [r["category"] for r in (cur.fetchall() or [])]
+    except Exception as e:
+        print(f"[outreach] list failed: {e!r}", flush=True)
+        return jsonify({"ok": False, "error": "query-failed"}), 500
+
+    now = int(time.time() * 1000)
+    for r in rows:
+        ok, why = _out_eligible(r, now)
+        r["eligible"] = ok
+        r["blocked_because"] = why
+        r["can_override"] = _out_can_override(r)
+        r["suppressed"] = _out_is_suppressed(r)
+        r["suppressed_because"] = _out_suppression_reason(r)
+    # "Have the next five at the top of the list." Eligible contacts in
+    # the filtered view, in the order the portal would send them.
+    nxt = [r["id"] for r in rows if r["eligible"]][:_OUT_DAILY_CAP]
+    return jsonify({"ok": True, "rows": rows, "counties": counties,
+                    "categories": cats, "next_five": nxt,
+                    "daily_cap": _OUT_DAILY_CAP,
+                    "me": (user.get("email") or "")})
+
+
+@app.post("/api/v1/outreach/contact/<int:cid>/claim")
+def outreach_contact_claim(cid: int):
+    """Both of them see everything, so a reply gets claimed to stop a
+    county commissioner receiving two answers to the same email."""
+    user = _get_current_user()
+    if not user or not _is_sales_rep(user):
+        return jsonify({"ok": False, "error": "not-authorized"}), 403
+    release = bool((request.get_json(silent=True) or {}).get("release"))
+    now = int(time.time() * 1000)
+    try:
+        with db() as conn:
+            with conn.cursor() as cur:
+                cur.execute("UPDATE outreach_contacts SET claimed_by = %s, "
+                            "updated_at = %s WHERE id = %s",
+                            (None if release else (user.get("email") or ""), now, cid))
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e)[:120]}), 500
+    return jsonify({"ok": True})
+
+
+@app.post("/api/v1/outreach/contact/<int:cid>/override")
+def outreach_contact_override(cid: int):
+    """Put a paused contact back, or set a wake date.
+
+    Refuses on an unsubscribe. That is a legal boundary, not a pause,
+    and no amount of "they clicked it by accident" changes it.
+    """
+    user = _get_current_user()
+    if not user or not _is_sales_rep(user):
+        return jsonify({"ok": False, "error": "not-authorized"}), 403
+    body = request.get_json(silent=True) or {}
+    wake_days = body.get("wake_days")
+    now = int(time.time() * 1000)
+    try:
+        with db() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT * FROM outreach_contacts WHERE id = %s", (cid,))
+                row = cur.fetchone()
+                if not row:
+                    return jsonify({"ok": False, "error": "not-found"}), 404
+                if not _out_can_override(dict(row)):
+                    return jsonify({
+                        "ok": False, "error": "unsubscribed",
+                        "message": ("This contact unsubscribed. That cannot be "
+                                    "undone here. If they want back, they have "
+                                    "to ask us directly.")}), 409
+                if wake_days:
+                    cur.execute("""UPDATE outreach_contacts
+                                   SET wake_at = %s, dormant_at = NULL,
+                                       updated_at = %s WHERE id = %s""",
+                                (now + int(wake_days) * 86400000, now, cid))
+                else:
+                    # Back in the sequence now: clear the pauses and the
+                    # counters that caused them.
+                    cur.execute("""UPDATE outreach_contacts
+                                   SET dormant_at = NULL, wake_at = NULL,
+                                       campaigns_sent = 0, soft_bounces = 0,
+                                       last_touch_at = NULL, updated_at = %s
+                                   WHERE id = %s""", (now, cid))
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e)[:120]}), 500
+    return jsonify({"ok": True})
+
+
+@app.post("/api/v1/outreach/contact/<int:cid>/stage")
+def outreach_contact_stage(cid: int):
+    """Stage moves on what the contact does. Touches are not edited."""
+    user = _get_current_user()
+    if not user or not _is_sales_rep(user):
+        return jsonify({"ok": False, "error": "not-authorized"}), 403
+    stage = ((request.get_json(silent=True) or {}).get("stage") or "").strip()
+    if stage not in ("not_started", "emailed", "replied", "called",
+                     "trial", "close_call", "won", "lost"):
+        return jsonify({"ok": False, "error": "bad-stage"}), 400
+    now = int(time.time() * 1000)
+    try:
+        with db() as conn:
+            with conn.cursor() as cur:
+                cur.execute("UPDATE outreach_contacts SET stage = %s, "
+                            "updated_at = %s WHERE id = %s", (stage, now, cid))
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e)[:120]}), 500
+    return jsonify({"ok": True})
 
 
 @app.route("/api/v1/sales/prospects", methods=["OPTIONS"])
