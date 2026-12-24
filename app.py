@@ -221,7 +221,7 @@ ROSIE_MISSED_BRIEF_ALERTS_ENABLED = (
 
 # Backend build identity (July 2026). Bumped with every shipped app.py so
 # the Command Center's version light can prove what's actually deployed.
-BACKEND_BUILD = "0702-366"
+BACKEND_BUILD = "0702-368"
 
 # Resend key as a module-level name (July 24, 2026). Two email senders,
 # team invites and Crew welcome emails, referenced this bare name but it
@@ -1368,6 +1368,11 @@ CREATE TABLE IF NOT EXISTS outreach_contacts (
     soft_bounces    INTEGER NOT NULL DEFAULT 0,   -- three in a row = dead
     dormant_at      BIGINT,
     wake_at         BIGINT,               -- "check back in the fall"
+    -- Set when this address, or anyone at the same organization,
+    -- already pays us. USD 105 was on the cold list the same morning we
+    -- learned they were a customer, so this is checked by the software
+    -- rather than by whoever happens to recognise the name.
+    customer_match  TEXT,
     source          TEXT,                 -- where the record came from
     source_date     BIGINT,               -- and when, so cold records show cold
     notes           TEXT,
@@ -3175,6 +3180,11 @@ ALTER TABLE sentry_subscribers ADD COLUMN IF NOT EXISTS zone_checked_at BIGINT;
 -- way to see how many people had left. Cleared when they text START.
 ALTER TABLE sentry_subscribers ADD COLUMN IF NOT EXISTS muted_groups TEXT;
             ALTER TABLE sentry_subscribers ADD COLUMN IF NOT EXISTS spc_alert_ymd TEXT;
+            ALTER TABLE outreach_contacts ADD COLUMN IF NOT EXISTS customer_match TEXT;
+            ALTER TABLE outreach_campaigns ADD COLUMN IF NOT EXISTS email1_hook TEXT;
+            ALTER TABLE outreach_campaigns ADD COLUMN IF NOT EXISTS email2_quote TEXT;
+            ALTER TABLE outreach_campaigns ADD COLUMN IF NOT EXISTS email2_quoted_at TEXT;
+            ALTER TABLE outreach_campaigns ADD COLUMN IF NOT EXISTS email2_outcome TEXT;
             ALTER TABLE sentry_subscribers ADD COLUMN IF NOT EXISTS quiet_start INTEGER;
             ALTER TABLE sentry_subscribers ADD COLUMN IF NOT EXISTS quiet_end INTEGER;
             ALTER TABLE sentry_subscribers ADD COLUMN IF NOT EXISTS sms_opted_out_at BIGINT;
@@ -51991,6 +52001,9 @@ def _out_can_override(c: dict) -> bool:
 
 def _out_eligible(c: dict, now_ms: int = None):
     """May this contact be queued for a new campaign? (ok, why_not)"""
+    # Never cold-pitch somebody who already pays us.
+    if (c or {}).get("customer_match"):
+        return False, f"already a customer, {c['customer_match']}"
     if _out_is_suppressed(c):
         return False, (_out_suppression_reason(c) or "suppressed")
     now = now_ms if now_ms is not None else int(time.time() * 1000)
@@ -52029,6 +52042,69 @@ def _out_quota_room(sent_today: int, cap_remaining: int) -> int:
         return 0
     return max(0, min(_OUT_DAILY_CAP - int(sent_today or 0),
                       cap_remaining - _OUT_QUOTA_FLOOR))
+
+
+def _out_customer_match(email: str, org_key: str):
+    """Does this address, or their organization, already pay us?
+
+    Checked by address first, then by shared work domain, because the
+    superintendent who would get the cold email is often not the person
+    whose name is on the subscription. A free email provider never
+    matches by domain, for the same reason it never groups.
+    """
+    e = (email or "").strip().lower()
+    if not e:
+        return None
+    dom = org_key or None
+    try:
+        with db() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT 1 FROM users WHERE LOWER(email) = %s", (e,))
+                if cur.fetchone():
+                    return "this address is a subscriber"
+                cur.execute("SELECT 1 FROM sentry_subscribers "
+                            "WHERE LOWER(email) = %s", (e,))
+                if cur.fetchone():
+                    return "this address is a subscriber"
+                if dom:
+                    cur.execute("SELECT 1 FROM users "
+                                "WHERE LOWER(email) LIKE %s LIMIT 1", ("%@" + dom,))
+                    if cur.fetchone():
+                        return f"someone at {dom} is a subscriber"
+                    cur.execute("SELECT 1 FROM sentry_subscribers "
+                                "WHERE LOWER(email) LIKE %s LIMIT 1", ("%@" + dom,))
+                    if cur.fetchone():
+                        return f"someone at {dom} is a subscriber"
+    except Exception as e2:
+        print(f"[outreach] customer check failed for {e}: {e2!r}", flush=True)
+        # Fail toward not emailing. A missed campaign costs far less
+        # than cold-pitching somebody who already pays us.
+        return "could not check"
+    return None
+
+
+def _out_rescan_customers() -> int:
+    """Re-check every contact. Customers arrive after a list is loaded,
+    so this cannot be an import-time check only."""
+    n = 0
+    try:
+        with db() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT id, email, org_key FROM outreach_contacts")
+                rows = [dict(r) for r in (cur.fetchall() or [])]
+        for r in rows:
+            match = _out_customer_match(r["email"], r.get("org_key"))
+            with db() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("UPDATE outreach_contacts SET customer_match = %s "
+                                "WHERE id = %s AND COALESCE(customer_match,'') "
+                                "IS DISTINCT FROM COALESCE(%s,'')",
+                                (match, r["id"], match))
+                    if cur.rowcount:
+                        n += 1
+    except Exception as e:
+        print(f"[outreach] rescan failed: {e!r}", flush=True)
+    return n
 
 
 def _out_record_reply(contact_id: int, headers: dict = None) -> dict:
@@ -75613,6 +75689,19 @@ def _out_email_footer(contact_id: int) -> str:
             f"{addr}")
 
 
+@app.post("/api/v1/outreach/rescan-customers")
+def outreach_rescan_customers():
+    """Re-check every contact against the subscriber tables.
+
+    Customers arrive after a list is loaded, so this cannot be an
+    import-time check only. Worth running before any campaign."""
+    user = _get_current_user()
+    if not user or not _is_sales_rep(user):
+        return jsonify({"ok": False, "error": "not-authorized"}), 403
+    changed = _out_rescan_customers()
+    return jsonify({"ok": True, "changed": changed})
+
+
 @app.post("/api/v1/outreach/preview")
 def outreach_preview():
     """Render either email exactly as it would send, against a real
@@ -75770,12 +75859,16 @@ def outreach_import():
                         cur.execute("""INSERT INTO outreach_contacts
                                        (name, email, title, org_name, org_key,
                                         county, state, category, source,
-                                        source_date, created_at, updated_at)
-                                       VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+                                        source_date, customer_match,
+                                        created_at, updated_at)
+                                       VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
                                     (name, email, title, org,
                                      _out_org_key(email), county,
                                      (b.get("state") or "KS").strip().upper(),
-                                     cat or "other", source, now, now, now))
+                                     cat or "other", source, now,
+                                     _out_customer_match(
+                                         email, _out_org_key(email)),
+                                     now, now))
                         added += 1
     except Exception as e:
         print(f"[outreach] import failed: {e!r}", flush=True)
@@ -76024,7 +76117,8 @@ def outreach_contacts_list():
                                        campaigns_sent, last_touch_at, claimed_by,
                                        replied_at, unsubscribed_at, hard_bounced_at,
                                        soft_bounces, dormant_at, wake_at,
-                                       source, source_date, notes
+                                       source, source_date, notes,
+                                      customer_match
                                 FROM outreach_contacts
                                 WHERE {' AND '.join(where)}
                                 ORDER BY county NULLS LAST, org_name NULLS LAST,
@@ -76049,6 +76143,7 @@ def outreach_contacts_list():
         r["can_override"] = _out_can_override(r)
         r["suppressed"] = _out_is_suppressed(r)
         r["suppressed_because"] = _out_suppression_reason(r)
+        r["is_customer"] = bool(r.get("customer_match"))
     # "Have the next five at the top of the list." Eligible contacts in
     # the filtered view, in the order the portal would send them.
     nxt = [r["id"] for r in rows if r["eligible"]][:_OUT_DAILY_CAP]
