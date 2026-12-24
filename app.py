@@ -221,7 +221,7 @@ ROSIE_MISSED_BRIEF_ALERTS_ENABLED = (
 
 # Backend build identity (July 2026). Bumped with every shipped app.py so
 # the Command Center's version light can prove what's actually deployed.
-BACKEND_BUILD = "0702-364"
+BACKEND_BUILD = "0702-365"
 
 # Resend key as a module-level name (July 24, 2026). Two email senders,
 # team invites and Crew welcome emails, referenced this bare name but it
@@ -25339,6 +25339,19 @@ tr.sup td{opacity:.55}
   color:#B8C7DE;font-size:14px;line-height:1.7;background:rgba(255,255,255,.03)}
 .note b{color:#fff}
 .wrapt{overflow-x:auto}
+.imp{border:1px solid rgba(126,182,255,.25);border-radius:12px;padding:14px 18px;margin-top:24px;
+  background:rgba(255,255,255,.03)}
+.imp summary{cursor:pointer;color:#7EB6FF;font-weight:800;font-size:13px;letter-spacing:.1em;
+  text-transform:uppercase}
+.imp p{color:#B8C7DE;font-size:14px;line-height:1.6;margin:12px 0}
+.imp textarea{width:100%;box-sizing:border-box;background:#0E1526;color:#EAF1FF;
+  border:1px solid rgba(126,182,255,.3);border-radius:10px;padding:11px 13px;
+  font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px;line-height:1.6}
+.imp button{background:rgba(30,107,255,.25);border:1px solid rgba(126,182,255,.5);color:#fff;
+  border-radius:10px;padding:10px 16px;font-size:14.5px;font-weight:700;cursor:pointer;
+  font-family:inherit}
+.imp .ok{color:#4ADE80;font-size:14px;margin-top:10px}
+.imp .err{color:#F08A8A;font-size:14px;margin-top:10px}
 </style></head><body>
 __WV_HEADER__
 <div class=metbar><div class=in>
@@ -25361,7 +25374,26 @@ __WV_HEADER__
   <div class=wrapt><table id=tbl><thead><tr>
     <th>Who</th><th>Where</th><th>Stage</th><th>Touches</th><th></th>
   </tr></thead><tbody id=rows></tbody></table></div>
-  <div id=empty class=empty style=display:none>No contacts yet.</div>
+  <div id=empty class=empty style=display:none>No contacts yet. Paste a list in below.</div>
+  <details class=imp><summary>Add contacts</summary>
+    <p>Paste a list, with or without a header row. A column holding an email
+    address is all that is required. Name, title, organization, county and
+    category are used when they are there.</p>
+    <textarea id=imp-text rows=7 placeholder="name,email,title,org,county,category
+Joe Hartman,em@sheridancountyks.gov,Emergency Manager,Sheridan County,Sheridan,em"></textarea>
+    <div class=bar2>
+      <input id=imp-source placeholder="Where it came from (e.g. Chris's list)">
+      <input id=imp-county placeholder="County, if the list has no column">
+      <select id=imp-cat><option value="">Category, if not in the list</option>
+        <option value="public_works">Public works</option>
+        <option value="em">Emergency management</option>
+        <option value="schools">Schools</option>
+        <option value="ag">Ag</option>
+        <option value="other">Other</option></select>
+      <button id=imp-go>Add them</button>
+    </div>
+    <div id=imp-out></div>
+  </details>
   <div class=note><b>Five a day, in total.</b> Not five each. Outreach stops
   entirely on a day with active warnings, because subscriber briefs and
   alerts share the same daily allowance and that is the day they matter most.
@@ -25436,9 +25468,12 @@ _OUTREACH_SCRIPT = """<script>
                  (r.county ? " &middot; " + esc(r.county) : "") + "</li>";
         }).join("") + "</ol>";
     } else {
-      nf.innerHTML = "<h3>Next up</h3><div class=none>Nobody here can be " +
-        "emailed today. Everyone is either in a conversation, waiting out " +
-        "the thirty day gap, or done with their three storms.</div>";
+      nf.innerHTML = "<h3>Next up</h3><div class=none>" + (rows.length
+        ? "Nobody here can be emailed today. Everyone is either in a " +
+          "conversation, waiting out the thirty day gap, or done with " +
+          "their three storms."
+        : "Nothing loaded yet. Paste a list in below and they will " +
+          "show up here.") + "</div>";
     }
 
     var tb = document.getElementById("rows");
@@ -25509,6 +25544,27 @@ _OUTREACH_SCRIPT = """<script>
   });
   ["f-county","f-cat","f-who"].forEach(function(id){
     document.getElementById(id).addEventListener("change", load);
+  });
+  document.getElementById("imp-go").addEventListener("click", function(){
+    var out = document.getElementById("imp-out");
+    out.innerHTML = "<div class=ok>Working...</div>";
+    post("/api/v1/outreach/import", {
+      text: document.getElementById("imp-text").value,
+      source: document.getElementById("imp-source").value,
+      county: document.getElementById("imp-county").value,
+      category: document.getElementById("imp-cat").value
+    }).then(function(j){
+      if(!j || !j.ok){
+        out.innerHTML = "<div class=err>" +
+          esc((j && (j.message || j.error)) || "That did not work.") + "</div>";
+        return;
+      }
+      var bits = [j.added + " added", j.updated + " already here, filled in"];
+      if(j.skipped) bits.push(j.skipped + " skipped, no usable address");
+      out.innerHTML = "<div class=ok>" + esc(bits.join(". ")) + ".</div>";
+      document.getElementById("imp-text").value = "";
+      load();
+    });
   });
   load();
 })();
@@ -75320,6 +75376,131 @@ def sales_campaign_letter():
     prospect card so a rep reads exactly what is on the owner's desk
     before dialing."""
     return _CAMPAIGN_LETTER_HTML
+
+
+@app.post("/api/v1/outreach/import")
+def outreach_import():
+    """Paste a list in, as CSV or tab separated.
+
+    Built because every source we have is a different shape: Chris's own
+    spreadsheet, a state directory, the old purchased list. They all end
+    up here, and every row is stamped with where it came from and when,
+    so a cold record never looks as solid as one that has replied.
+    """
+    user = _get_current_user()
+    if not user or not _is_sales_rep(user):
+        return jsonify({"ok": False, "error": "not-authorized"}), 403
+    b = request.get_json(silent=True) or {}
+    text = (b.get("text") or "").strip()
+    source = (b.get("source") or "pasted").strip()[:120]
+    default_county = (b.get("county") or "").strip()
+    default_cat = (b.get("category") or "").strip()
+    if not text:
+        return jsonify({"ok": False, "error": "nothing-pasted"}), 400
+
+    import csv as _csv
+    import io as _io
+    delim = "\t" if text.count("\t") > text.count(",") else ","
+    try:
+        rows = list(_csv.reader(_io.StringIO(text), delimiter=delim))
+    except Exception:
+        return jsonify({"ok": False, "error": "could-not-read"}), 400
+    if not rows:
+        return jsonify({"ok": False, "error": "nothing-pasted"}), 400
+
+    # Header matching is loose on purpose. Nobody is going to rename
+    # their columns to suit us.
+    def pick(names, hdr):
+        for i, h in enumerate(hdr):
+            k = (h or "").strip().lower().replace(" ", "").replace("_", "")
+            if k in names:
+                return i
+        return None
+
+    hdr = [c.strip() for c in rows[0]]
+    looks_like_header = any("@" not in c for c in hdr) and any(
+        (c or "").strip().lower().replace(" ", "") in
+        ("email", "emailaddress", "e-mail", "name", "contact", "county")
+        for c in hdr)
+    i_email = pick({"email", "emailaddress", "e-mail", "mail"}, hdr)
+    i_name = pick({"name", "contact", "contactname", "fullname", "person"}, hdr)
+    i_title = pick({"title", "role", "position", "job"}, hdr)
+    i_org = pick({"org", "organization", "organisation", "business",
+                  "company", "entity", "district", "agency"}, hdr)
+    i_county = pick({"county"}, hdr)
+    i_cat = pick({"category", "type", "sector", "kind"}, hdr)
+    body = rows[1:] if looks_like_header else rows
+    if i_email is None:
+        # No header, so guess: the column holding an @ is the address.
+        for r in body:
+            for i, cell in enumerate(r):
+                if "@" in (cell or ""):
+                    i_email = i
+                    break
+            if i_email is not None:
+                break
+    if i_email is None:
+        return jsonify({"ok": False, "error": "no-email-column",
+                        "message": "No column looked like an email address."}), 400
+
+    now = int(time.time() * 1000)
+    added = updated = skipped = 0
+    bad = []
+    try:
+        with db() as conn:
+            with conn.cursor() as cur:
+                for r in body:
+                    if not r or len(r) <= i_email:
+                        continue
+                    email = (r[i_email] or "").strip().lower()
+                    if "@" not in email or "." not in email.rsplit("@", 1)[-1]:
+                        if email:
+                            bad.append(email[:60])
+                        skipped += 1
+                        continue
+
+                    def cell(i):
+                        return ((r[i] or "").strip()
+                                if i is not None and len(r) > i else "")
+
+                    name = cell(i_name)
+                    title = cell(i_title)
+                    org = cell(i_org)
+                    county = cell(i_county) or default_county
+                    cat = (cell(i_cat) or default_cat).lower().replace(" ", "_")
+                    cur.execute("SELECT id FROM outreach_contacts WHERE email = %s",
+                                (email,))
+                    if cur.fetchone():
+                        # Fill gaps on an existing row; never overwrite
+                        # anything already known, and never touch the
+                        # suppression columns from an import.
+                        cur.execute("""UPDATE outreach_contacts SET
+                                       name = COALESCE(NULLIF(name,''), %s),
+                                       title = COALESCE(NULLIF(title,''), %s),
+                                       org_name = COALESCE(NULLIF(org_name,''), %s),
+                                       county = COALESCE(NULLIF(county,''), %s),
+                                       category = COALESCE(NULLIF(category,''), %s),
+                                       updated_at = %s
+                                       WHERE email = %s""",
+                                    (name, title, org, county, cat, now, email))
+                        updated += 1
+                    else:
+                        cur.execute("""INSERT INTO outreach_contacts
+                                       (name, email, title, org_name, org_key,
+                                        county, state, category, source,
+                                        source_date, created_at, updated_at)
+                                       VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+                                    (name, email, title, org,
+                                     _out_org_key(email), county,
+                                     (b.get("state") or "KS").strip().upper(),
+                                     cat or "other", source, now, now, now))
+                        added += 1
+    except Exception as e:
+        print(f"[outreach] import failed: {e!r}", flush=True)
+        return jsonify({"ok": False, "error": str(e)[:140]}), 500
+
+    return jsonify({"ok": True, "added": added, "updated": updated,
+                    "skipped": skipped, "bad_rows": bad[:10]})
 
 
 @app.post("/api/v1/outreach/campaign")
