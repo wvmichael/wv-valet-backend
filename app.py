@@ -221,7 +221,7 @@ ROSIE_MISSED_BRIEF_ALERTS_ENABLED = (
 
 # Backend build identity (July 2026). Bumped with every shipped app.py so
 # the Command Center's version light can prove what's actually deployed.
-BACKEND_BUILD = "0702-361"
+BACKEND_BUILD = "0702-363"
 
 # Resend key as a module-level name (July 24, 2026). Two email senders,
 # team invites and Crew welcome emails, referenced this bare name but it
@@ -41645,6 +41645,41 @@ def _admin_billing_audit_preflight():
     return ("", 204)
 
 
+@app.route("/api/v1/admin/spc-check", methods=["GET"])
+def admin_spc_check():
+    """What the outlook parser actually sees for a point, right now.
+
+    Exists so a missing brief line can be told apart from a quiet day.
+    Without it, "no line this morning" could mean SPC dropped the risk
+    overnight or it could mean we never read their file correctly, and
+    those need opposite fixes."""
+    user = _get_current_user()
+    if not user or "admin" not in (user.get("roles") or []):
+        return jsonify({"ok": False, "error": "not-authorized"}), 403
+    try:
+        lat = float(request.args.get("lat") or 40.0481)      # Lebanon, IN
+        lng = float(request.args.get("lng") or -86.4689)
+    except Exception:
+        return jsonify({"ok": False, "error": "bad-coords"}), 400
+
+    out = {"ok": True, "lat": lat, "lng": lng, "days": {}}
+    for day in (1, 2):
+        shapes = _spc_fetch_outlook(day)
+        hit = _spc_risk_for(lat, lng, day)
+        cached = _SPC_CACHE.get(day)
+        out["days"][str(day)] = {
+            # Zero polygons means the fetch failed or the labels did not
+            # match; a number here means we read their file.
+            "polygons_read": len(shapes),
+            "levels_in_file": sorted({lv for lv, _g in shapes}),
+            "risk_here": (_SPC_WORDS[hit[0]] if hit else None),
+            "own_message": bool(hit and hit[0] >= _SPC_ALERT_FROM),
+            "cached_age_sec": (int(time.time() - cached[0] / 1000) if cached else None),
+        }
+    out["brief_line"] = _spc_brief_line(lat, lng) or None
+    return jsonify(out)
+
+
 @app.route("/api/v1/admin/abandoned-checkouts", methods=["OPTIONS"])
 def admin_abandoned_preflight():
     return ("", 204)
@@ -50761,9 +50796,13 @@ def _ww_phrase_amount(inches):
     number and no range at all.
     """
     n = int(round(float(inches or 0)))
+    # Name the hazard. This said "about an inch" with nothing after it,
+    # so the message read "expects about an inch at 1205 Chestnut Lane"
+    # and never said of what. The ice phrase beside it has always said
+    # "of ice". (Michael, Dec 24, 2026.)
     if n <= 1:
-        return "about an inch"
-    return f"about {n} inches"
+        return "about an inch of snow"
+    return f"about {n} inches of snow"
 
 
 def _ww_when(best_day: str, lead: int) -> str:
@@ -50942,9 +50981,17 @@ def _winter_watch_pass() -> int:
                 # Storm we were tracking has fallen apart: say so once.
                 if same_storm and told_stage and (told_snow >= _WW_SNOW_IN
                                                   or told_ice >= _WW_ICE_IN):
+                    # Same gap as the phrase above: say what fell apart.
+                    # This branch fires for ice storms too, and ice is
+                    # measured in tenths, so "less than an inch" would be
+                    # wrong as well as vague.
+                    gone = ("little or no ice"
+                            if (told_ice >= _WW_ICE_IN
+                                and told_ice * 40 >= told_snow)
+                            else "less than an inch of snow")
                     body = (f"WeatherValet Stormline: that system has trended "
-                            f"down. The Weather Service now shows less than "
-                            f"an inch for {where}.")
+                            f"down. The Weather Service now shows {gone} "
+                            f"for {where}.")
                     best_day, snow, ice, stage = None, 0, 0, 0
                 else:
                     skipped["below_threshold"] += 1
