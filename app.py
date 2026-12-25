@@ -74,6 +74,7 @@ import functools
 import json
 import os
 import re
+import math
 import secrets
 import sys
 import time
@@ -221,7 +222,7 @@ ROSIE_MISSED_BRIEF_ALERTS_ENABLED = (
 
 # Backend build identity (July 2026). Bumped with every shipped app.py so
 # the Command Center's version light can prove what's actually deployed.
-BACKEND_BUILD = "0702-377"
+BACKEND_BUILD = "0702-379"
 
 # Resend key as a module-level name (July 24, 2026). Two email senders,
 # team invites and Crew welcome emails, referenced this bare name but it
@@ -25490,6 +25491,227 @@ def _is_sales_rep(user: dict) -> bool:
         return False
 
 
+_BIZWX_PAGE = """<!doctype html><html lang=en><head><meta charset=utf-8>
+<meta name=viewport content="width=device-width,initial-scale=1">
+<title>Business Weather - WeatherValet</title><meta name=robots content="noindex">
+<style>
+__WV_TOKENS__
+:root{--accent:#1E6BFF}
+__MET_CHROME__
+.wrapx{max-width:1060px;margin:0 auto;padding:30px 22px 70px}
+h1{font-size:clamp(24px,3.6vw,32px);font-weight:900;letter-spacing:-.03em;color:#fff;margin:0 0 4px}
+.sub{color:#B8C7DE;font-size:15.5px;margin:0 0 22px;line-height:1.6}
+.warn{border:1.5px solid rgba(240,138,138,.45);background:rgba(240,138,138,.08);
+  border-radius:12px;padding:13px 17px;color:#F2C4C4;font-size:14.5px;margin-bottom:22px;line-height:1.6}
+.ok2{border-color:rgba(74,222,128,.45);background:rgba(74,222,128,.08);color:#A9E9C0}
+.card{border:1.5px solid rgba(126,182,255,.28);border-radius:15px;padding:20px 22px;
+  margin-bottom:18px;background:linear-gradient(168deg,#151D32 0%,#0E1526 100%)}
+.card h2{margin:0 0 14px;font-size:13px;letter-spacing:.11em;text-transform:uppercase;
+  color:#7EB6FF;font-weight:800}
+label{display:block;color:#B8C7DE;font-size:13px;margin:12px 0 5px;font-weight:600}
+input,select{width:100%;box-sizing:border-box;background:#0C1322;color:#EAF1FF;
+  border:1px solid rgba(126,182,255,.3);border-radius:10px;padding:11px 13px;
+  font-size:15px;font-family:inherit}
+.row{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+button{background:#1E6BFF;border:0;color:#fff;border-radius:10px;padding:12px 20px;
+  font-size:15px;font-weight:700;cursor:pointer;font-family:inherit;margin-top:16px}
+button.ghost{background:none;border:1px solid rgba(126,182,255,.4);color:#CFE0FF;
+  padding:8px 14px;font-size:13.5px;margin-top:0}
+.site{border-bottom:1px solid rgba(126,182,255,.14);padding:14px 0}
+.site:last-child{border-bottom:0}
+.site b{color:#fff;font-size:16px}
+.site small{display:block;color:#8FA6C6;font-size:13px;margin-top:3px;line-height:1.55}
+.acts{margin-top:9px;display:flex;gap:8px;flex-wrap:wrap}
+pre{white-space:pre-wrap;background:#0A1020;border:1px solid rgba(126,182,255,.22);
+  border-radius:11px;padding:15px 17px;color:#EAF1FF;font-size:14.5px;line-height:1.65;
+  font-family:ui-monospace,SFMono-Regular,Menlo,monospace;margin:12px 0 0}
+.logrow{border-bottom:1px solid rgba(126,182,255,.12);padding:13px 0}
+.logrow:last-child{border-bottom:0}
+.logrow .when{color:#7EB6FF;font-size:12.5px;font-weight:700;letter-spacing:.04em}
+.logrow .who{color:#8FA6C6;font-size:12.5px;margin-top:6px}
+.tag{display:inline-block;padding:2px 9px;border-radius:999px;font-size:11px;
+  font-weight:700;border:1px solid rgba(126,182,255,.35);color:#B8C7DE;margin-left:7px}
+.tag.alert{border-color:#F0A868;color:#F0A868}
+.tag.missed{border-color:#F08A8A;color:#F08A8A}
+.muted{color:#8FA6C6;font-size:14px;line-height:1.6}
+</style></head><body>
+__WV_HEADER__
+<div class=metbar><div class=in><nav class=metnav>
+  <a class=on href="/portal/weather">Business Weather</a>
+  <a href="/portal/sales">Outreach</a><a href="/portal">Your portal</a>
+</nav></div></div>
+<div class=wrapx>
+  <h1>Business Weather</h1>
+  <p class=sub>Watched places, their lines, and every message we have sent about them.</p>
+  <div id=sendstate class=warn></div>
+
+  <div class=card>
+    <h2>Watch a place</h2>
+    <label>Address</label>
+    <input id=f-address placeholder="1205 Chestnut Lane, Lebanon, IN 46052">
+    <div class=row>
+      <div><label>Call it</label>
+        <input id=f-name placeholder="the Lebanon yard"></div>
+      <div><label>Trade</label><select id=f-trade></select></div>
+    </div>
+    <div class=row>
+      <div><label>Decision hour</label><input id=f-hour type=number value=4 min=0 max=23></div>
+      <div><label>Night before (optional)</label><input id=f-preview type=number placeholder="18" min=0 max=23></div>
+    </div>
+    <div class=row>
+      <div><label>Mobile for the first seat</label><input id=f-phone placeholder="7655550100"></div>
+      <div><label>Coverage</label><select id=f-cov>
+        <option value=automated_only>Automated, no Meteorologist</option>
+        <option value=met_assisted>A Meteorologist covers this area</option>
+      </select></div>
+    </div>
+    <button id=go>Start watching</button>
+    <div id=out></div>
+  </div>
+
+  <div class=card>
+    <h2>Watched places</h2>
+    <div id=sites class=muted>Loading...</div>
+  </div>
+
+  <div class=card id=reccard style=display:none>
+    <h2>The record</h2>
+    <div id=rules class=muted></div>
+    <div id=log></div>
+  </div>
+</div>
+__WV_FOOTER__
+</body></html>"""
+
+_BIZWX_SCRIPT = """<script>
+(function(){
+  var PRESETS = __PRESETS__;
+  function esc(s){ return String(s==null?"":s).replace(/[&<>"]/g, function(c){
+    return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]; }); }
+  function when(ms){
+    if(!ms) return "";
+    var d = new Date(Number(ms));
+    return d.toLocaleString(undefined,{month:"short",day:"numeric",
+      hour:"numeric",minute:"2-digit"});
+  }
+  function post(u,b){ return fetch(u,{method:"POST",credentials:"include",
+    headers:{"Content-Type":"application/json"},body:JSON.stringify(b||{})})
+    .then(function(r){return r.json();}); }
+  function get(u){ return fetch(u,{credentials:"include"})
+    .then(function(r){return r.json();}); }
+
+  var sel = document.getElementById("f-trade");
+  Object.keys(PRESETS).forEach(function(k){
+    var o = document.createElement("option");
+    o.value = k; o.textContent = PRESETS[k]; sel.appendChild(o);
+  });
+
+  function loadSites(){
+    get("/api/v1/biz/sites").then(function(j){
+      if(!j || !j.ok) return;
+      var sw = document.getElementById("sendstate");
+      sw.className = j.sending_on ? "warn ok2" : "warn";
+      sw.textContent = j.sending_on
+        ? "Sending is ON. Real messages go to the seats below."
+        : "Sending is OFF. Everything is composed and recorded, nothing leaves the building.";
+      var el = document.getElementById("sites");
+      if(!j.sites.length){ el.textContent = "Nothing watched yet."; return; }
+      el.innerHTML = "";
+      j.sites.forEach(function(s){
+        var d = document.createElement("div");
+        d.className = "site";
+        d.innerHTML = "<b>" + esc(s.site_name || s.address) + "</b>" +
+          "<small>" + esc(s.address) + "<br>" +
+          esc(PRESETS[s.trade] || s.trade) + " &middot; " + s.rules + " lines &middot; " +
+          s.seats + " seat" + (s.seats===1?"":"s") +
+          " &middot; brief at " + s.decision_hour + ":00" +
+          (s.preview_hour!=null ? " &middot; night before at " + s.preview_hour + ":00" : "") +
+          (s.coverage_mode==="met_assisted" ? " &middot; Meteorologist covers this" : " &middot; automated") +
+          "</small><div class=acts>" +
+          "<button class=ghost data-a=run data-id=" + s.id + ">Show today's brief</button>" +
+          "<button class=ghost data-a=rec data-id=" + s.id + ">The record</button>" +
+          "</div><div id=o-" + s.id + "></div>";
+        el.appendChild(d);
+      });
+    });
+  }
+
+  document.getElementById("go").addEventListener("click", function(){
+    var out = document.getElementById("out");
+    out.innerHTML = "<pre>Looking up that address...</pre>";
+    post("/api/v1/biz/site", {
+      address: document.getElementById("f-address").value,
+      site_name: document.getElementById("f-name").value,
+      trade: document.getElementById("f-trade").value,
+      decision_hour: document.getElementById("f-hour").value,
+      preview_hour: document.getElementById("f-preview").value,
+      phone: document.getElementById("f-phone").value,
+      coverage_mode: document.getElementById("f-cov").value
+    }).then(function(j){
+      if(!j || !j.ok){
+        out.innerHTML = "<pre>" + esc((j && (j.message || j.error)) ||
+          "That did not work.") + "</pre>";
+        return;
+      }
+      out.innerHTML = "<pre>Watching it. " + j.rules +
+        " lines set from the preset.</pre>";
+      document.getElementById("f-address").value = "";
+      document.getElementById("f-name").value = "";
+      loadSites();
+    });
+  });
+
+  document.addEventListener("click", function(e){
+    var b = e.target.closest ? e.target.closest("button[data-a]") : null;
+    if(!b) return;
+    var id = b.getAttribute("data-id"), a = b.getAttribute("data-a");
+    if(a === "run"){
+      var o = document.getElementById("o-" + id);
+      o.innerHTML = "<pre>Working it out...</pre>";
+      post("/api/v1/biz/run-now", {site_id: id}).then(function(j){
+        if(!j || !j.ok){
+          o.innerHTML = "<pre>" + esc((j && (j.message || j.error)) || "failed") + "</pre>";
+          return;
+        }
+        var to = (j.would_send_to || []).map(function(p){ return p.to; }).join(", ");
+        o.innerHTML = "<pre>" + esc(j.body) + "</pre>" +
+          "<div class=logrow><span class=who>" +
+          (j.sending_on ? "Would send to: " : "Would go to (sending is off): ") +
+          esc(to || "nobody, no seats yet") + "</span></div>";
+      });
+    }
+    if(a === "rec"){
+      document.getElementById("reccard").style.display = "block";
+      get("/api/v1/biz/record?site_id=" + id).then(function(j){
+        if(!j || !j.ok) return;
+        document.getElementById("rules").innerHTML = (j.rules || []).map(function(r){
+          return esc(r.metric) + " " + esc(r.comparator) + " " +
+            r.limit_value + esc(r.units) +
+            (r.label ? " <span class=tag>" + esc(r.label) + "</span>" : "");
+        }).join("<br>") || "No lines set.";
+        var L = document.getElementById("log");
+        if(!j.log.length){ L.innerHTML = "<p class=muted>Nothing sent yet.</p>"; return; }
+        L.innerHTML = j.log.map(function(r){
+          var who = [];
+          try { who = JSON.parse(r.recipients || "[]"); } catch(e){}
+          return "<div class=logrow><span class=when>" + esc(when(r.sent_at)) +
+            "</span><span class='tag " + (r.kind==="missed"?"missed":
+              (r.state==="alert"?"alert":"")) + "'>" + esc(r.kind) + "</span>" +
+            "<pre>" + esc(r.body) + "</pre>" +
+            "<div class=who>" + (who.length
+              ? who.map(function(w){ return esc(w.to) + ": " + esc(w.status); }).join(" &middot; ")
+              : "no recipients recorded") +
+            (r.reason ? " &middot; " + esc(r.reason) : "") + "</div></div>";
+        }).join("");
+      });
+    }
+  });
+
+  loadSites();
+})();
+</script>"""
+
+
 _OUTREACH_PAGE = """<!doctype html><html lang=en><head><meta charset=utf-8>
 <meta name=viewport content="width=device-width,initial-scale=1">
 <title>Outreach - WeatherValet</title><meta name=robots content="noindex">
@@ -26009,6 +26231,25 @@ _SALES_SCRIPT = """<script>
   load();
 })();
 </script>"""
+
+
+@app.get("/portal/weather")
+def portal_business_weather():
+    """Create a watched place and read its record. Staff only for now."""
+    user = _get_current_user()
+    if not user:
+        return redirect("/signin", code=302)
+    if not _is_sales_rep(user):
+        return redirect("/portal", code=302)
+    spa = os.environ.get("FRONTEND_BASE_URL", "https://weathervalet.ai").rstrip("/")
+    presets = {k: v["name"] for k, v in _BIZ_PRESETS.items()}
+    return wv_shell(_BIZWX_PAGE
+                    .replace("__MET_CHROME__", _MET_CHROME_CSS)
+                    .replace("__SPA__", spa)
+                    .replace("__WV_FOOTER__",
+                             _BIZWX_SCRIPT.replace("__PRESETS__",
+                                                   json.dumps(presets))
+                             + "\n__WV_FOOTER__"))
 
 
 @app.get("/portal/sales")
@@ -52189,6 +52430,15 @@ def _biz_fetch_grid(grid_url: str):
         return hit[1] if hit else {}
 
     out = {}
+    # The gridpoint response carries the cell's elevation. We need it to
+    # say how far above or below a reporting station a site sits, which
+    # matters more than distance in mountain country.
+    elev = (props.get("elevation") or {})
+    if elev.get("value") is not None:
+        ev = float(elev["value"])
+        out["_elevation_ft"] = (ev * 3.28084
+                                if "m" in (elev.get("unitCode") or "").lower()
+                                else ev)
     for metric, (field, want) in _BIZ_METRICS.items():
         blk = props.get(field) or {}
         uom = blk.get("uom") or ""
@@ -52422,6 +52672,154 @@ def _biz_next_impact(site: dict, rules: list, after_ymd: str, days: int = 6):
             return {"ymd": ymd, "day": day_word,
                     "metric": first["metric"], "ev": ev}
     return None
+
+
+# ══ Observations, and when to refuse to report one ═════════════════════
+# The Event Record is only worth anything if it survives being checked.
+# A snow total from a station fifty miles away and four thousand feet
+# down is not a caveated number, it is a wrong one, and it would be
+# wrong on a page somebody hands to an adjuster.
+#
+# So there is a point where the honest output is a blank with a reason,
+# not a figure with a footnote. Same discipline as refusing to say all
+# clear, applied to observations.
+
+# Thresholds differ BY METRIC, because representativeness does. A
+# temperature travels thirty miles across flat ground quite happily. A
+# snow total does not travel fifteen. Wind is the worst of the three,
+# because terrain decides it.
+#                   (representative: mi, ft) (caveated: mi, ft)
+_BIZ_REPRESENTATIVE = {
+    "temp_min":  ((25, 500), (40, 1200)),
+    "temp_max":  ((25, 500), (40, 1200)),
+    "dewpoint":  ((25, 500), (40, 1200)),
+    "snow":      ((15, 500), (25, 1000)),
+    "ice":       ((15, 500), (25, 1000)),
+    "precip":    ((15, 500), (25, 1000)),
+    "wind_gust": ((15, 400), (25, 800)),
+    "wind_speed": ((15, 400), (25, 800)),
+}
+_BIZ_STATION_CACHE = {}          # grid_url -> (fetched_ms, station)
+
+
+def _biz_miles(lat1, lng1, lat2, lng2) -> float:
+    r = 3958.8
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp, dl = math.radians(lat2 - lat1), math.radians(lng2 - lng1)
+    a = (math.sin(dp / 2) ** 2
+         + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2)
+    return 2 * r * math.asin(min(1.0, math.sqrt(a)))
+
+
+def _biz_nearest_station(site: dict):
+    """The closest reporting station to a site, with its elevation.
+
+    Cached per grid cell: every site in the same square has the same
+    nearest station, so this is one lookup for a whole corridor.
+    """
+    grid = site.get("grid_url")
+    if not grid:
+        return None
+    now_ms = int(time.time() * 1000)
+    hit = _BIZ_STATION_CACHE.get(grid)
+    if hit and now_ms - hit[0] < 7 * 86400000:      # stations do not move
+        return hit[1]
+    try:
+        req = urllib.request.Request(grid.rstrip("/") + "/stations",
+                                     headers=_NWS_UA)
+        with urllib.request.urlopen(req, timeout=12) as resp:
+            feats = (json.loads(resp.read().decode("utf-8"))
+                     .get("features") or [])
+        best = None
+        for f in feats[:10]:
+            p = f.get("properties") or {}
+            g = (f.get("geometry") or {}).get("coordinates") or []
+            if len(g) < 2:
+                continue
+            el = (p.get("elevation") or {})
+            el_ft = None
+            if el.get("value") is not None:
+                el_ft = (float(el["value"]) * 3.28084
+                         if "m" in (el.get("unitCode") or "").lower()
+                         else float(el["value"]))
+            cand = {"id": p.get("stationIdentifier"),
+                    "name": p.get("name"),
+                    "lat": g[1], "lng": g[0], "elevation_ft": el_ft,
+                    "distance_mi": round(_biz_miles(
+                        float(site["lat"]), float(site["lng"]), g[1], g[0]), 1)}
+            if best is None or cand["distance_mi"] < best["distance_mi"]:
+                best = cand
+        if best:
+            _BIZ_STATION_CACHE[grid] = (now_ms, best)
+        return best
+    except Exception as e:
+        print(f"[biz] station lookup failed: {e!r}", flush=True)
+        return hit[1] if hit else None
+
+
+def _biz_station_block(site: dict, metric: str, site_elevation_ft=None):
+    """What the Event Record prints about where an observation came from.
+
+    status is representative, caveated, or no_representative_station.
+    The last one carries a reason and NO number, because an honest
+    blank is worth more than a figure that falls apart when checked.
+    """
+    st = _biz_nearest_station(site)
+    if not st:
+        return {"status": "no_representative_station",
+                "reason": "No reporting station could be found for this area."}
+    out = {"station_id": st.get("id"), "station_name": st.get("name"),
+           "distance_mi": st.get("distance_mi"),
+           "elevation_delta_ft": None, "status": "representative",
+           "reason": None}
+    if site_elevation_ft is not None and st.get("elevation_ft") is not None:
+        out["elevation_delta_ft"] = int(round(
+            st["elevation_ft"] - float(site_elevation_ft)))
+
+    (rep_mi, rep_ft), (cav_mi, cav_ft) = _BIZ_REPRESENTATIVE.get(
+        metric, ((20, 500), (35, 1000)))
+    d = out["distance_mi"] or 0
+    dz = abs(out["elevation_delta_ft"] or 0)
+
+    if d <= rep_mi and dz <= rep_ft:
+        return out
+    if d <= cav_mi and dz <= cav_ft:
+        out["status"] = "caveated"
+        out["reason"] = (f"Nearest station is {d} miles away"
+                         + (f" and {dz} feet different in elevation"
+                            if out["elevation_delta_ft"] is not None else "")
+                         + ". Treat this as nearby, not as a reading at "
+                           "your address.")
+        return out
+    bits = []
+    if d > cav_mi:
+        bits.append(f"{d} miles away")
+    if dz > cav_ft:
+        bits.append(f"{dz} feet different in elevation")
+    out["status"] = "no_representative_station"
+    out["reason"] = ("The nearest reporting station is "
+                     + " and ".join(bits)
+                     + ". No figure is given for this site, because one "
+                       "from that far off would not describe it.")
+    return out
+
+
+def _biz_observation_line(site: dict, metric: str, value, observed_at_ms,
+                          site_elevation_ft=None) -> dict:
+    """An observed figure with its provenance, or a blank with a reason.
+
+    observed_at is not optional. A total from eight hours ago is not
+    the storm total, and a record without a time on it cannot be
+    checked, which is the only thing a record is for.
+    """
+    block = _biz_station_block(site, metric, site_elevation_ft)
+    if block["status"] == "no_representative_station":
+        block["value"] = None
+        block["observed_at"] = None
+        return block
+    block["value"] = value
+    block["observed_at"] = observed_at_ms
+    return block
 
 
 def _biz_compose_brief(site: dict, ev: dict, summary: str = "",
@@ -77167,6 +77565,202 @@ def _outreach_send_pass() -> int:
     if sent:
         print(f"[outreach] sent {sent}", flush=True)
     return sent
+
+
+@app.post("/api/v1/biz/site")
+def biz_create_site():
+    """Create a watched place, seed its trade preset, add the first seat.
+
+    Deliberately one call. Three separate ones would let somebody end up
+    with a site that has no rules, which evaluates to nothing and then
+    looks like the product is broken.
+    """
+    user = _get_current_user()
+    if not user or not _is_sales_rep(user):
+        return jsonify({"ok": False, "error": "not-authorized"}), 403
+    b = request.get_json(silent=True) or {}
+    address = (b.get("address") or "").strip()
+    if not address:
+        return jsonify({"ok": False, "error": "need-address"}), 400
+    trade = (b.get("trade") or "snow_ice").strip()
+    if trade not in _BIZ_PRESETS:
+        return jsonify({"ok": False, "error": "unknown-trade",
+                        "known": sorted(_BIZ_PRESETS)}), 400
+
+    geo = None
+    try:
+        geo = _geocode_address(address)
+    except Exception as e:
+        print(f"[biz] geocode failed: {e!r}", flush=True)
+    if not geo or geo.get("lat") is None:
+        return jsonify({"ok": False, "error": "address-not-found",
+                        "message": "That address could not be placed. Try "
+                                   "adding the city and state."}), 400
+    lat, lng = float(geo["lat"]), float(geo["lng"])
+    grid = None
+    try:
+        grid = _nws_grid_url(lat, lng)
+    except Exception as e:
+        print(f"[biz] grid lookup failed: {e!r}", flush=True)
+    if not grid:
+        return jsonify({"ok": False, "error": "outside-coverage",
+                        "message": "The National Weather Service does not "
+                                   "publish a forecast grid for that "
+                                   "location."}), 400
+
+    now = int(time.time() * 1000)
+    try:
+        with db() as conn:
+            with conn.cursor() as cur:
+                cur.execute("""INSERT INTO business_sites
+                               (user_id, org_name, site_name, address, lat, lng,
+                                grid_url, tz_name, trade, decision_hour,
+                                preview_hour, coverage_mode, starts_on, ends_on,
+                                created_at, updated_at)
+                               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                               RETURNING id""",
+                            (user.get("id"), (b.get("org_name") or "").strip() or None,
+                             (b.get("site_name") or "").strip() or None,
+                             address, lat, lng, grid,
+                             (b.get("tz_name") or "America/Indiana/Indianapolis"),
+                             trade, int(b.get("decision_hour") or 4),
+                             (int(b["preview_hour"])
+                              if str(b.get("preview_hour") or "").strip() else None),
+                             (b.get("coverage_mode") or "automated_only"),
+                             (b.get("starts_on") or None),
+                             (b.get("ends_on") or None), now, now))
+                site_id = cur.fetchone()["id"]
+
+                for r in _BIZ_PRESETS[trade]["rules"]:
+                    cur.execute("""INSERT INTO business_rules
+                                   (site_id, metric, comparator, limit_value,
+                                    units, label, preset_key, is_customized,
+                                    enabled, created_at, updated_at)
+                                   VALUES (%s,%s,%s,%s,%s,%s,%s,FALSE,TRUE,%s,%s)""",
+                                (site_id, r["metric"], r["comparator"],
+                                 r["limit_value"], r["units"], r["label"],
+                                 trade, now, now))
+
+                phone = (b.get("phone") or "").strip()
+                email = (b.get("email") or "").strip()
+                if phone or email:
+                    cur.execute("""INSERT INTO business_seats
+                                   (site_id, name, seat_role, phone, email,
+                                    wants, active, created_at)
+                                   VALUES (%s,%s,'owner',%s,%s,'all',TRUE,%s)""",
+                                (site_id, (b.get("name") or "").strip() or None,
+                                 phone or None, email or None, now))
+    except Exception as e:
+        print(f"[biz] site create failed: {e!r}", flush=True)
+        return jsonify({"ok": False, "error": str(e)[:160]}), 500
+
+    return jsonify({"ok": True, "site_id": site_id, "lat": lat, "lng": lng,
+                    "grid_url": grid,
+                    "rules": len(_BIZ_PRESETS[trade]["rules"])})
+
+
+@app.get("/api/v1/biz/sites")
+def biz_list_sites():
+    user = _get_current_user()
+    if not user or not _is_sales_rep(user):
+        return jsonify({"ok": False, "error": "not-authorized"}), 403
+    try:
+        with db() as conn:
+            with conn.cursor() as cur:
+                cur.execute("""SELECT s.*,
+                                 (SELECT COUNT(*) FROM business_rules r
+                                   WHERE r.site_id = s.id AND r.enabled) AS rules,
+                                 (SELECT COUNT(*) FROM business_seats t
+                                   WHERE t.site_id = s.id AND t.active) AS seats
+                               FROM business_sites s
+                               WHERE s.active ORDER BY s.id DESC LIMIT 200""")
+                sites = [dict(r) for r in (cur.fetchall() or [])]
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e)[:140]}), 500
+    return jsonify({"ok": True, "sites": sites,
+                    "sending_on": _BIZ_SENDING_ENABLED})
+
+
+@app.get("/api/v1/biz/record")
+def biz_record():
+    """The log for one site: what we said, when, and who it reached."""
+    user = _get_current_user()
+    if not user or not _is_sales_rep(user):
+        return jsonify({"ok": False, "error": "not-authorized"}), 403
+    try:
+        site_id = int(request.args.get("site_id") or 0)
+    except Exception:
+        return jsonify({"ok": False, "error": "bad-site"}), 400
+    try:
+        with db() as conn:
+            with conn.cursor() as cur:
+                cur.execute("""SELECT * FROM business_brief_log
+                               WHERE site_id = %s ORDER BY sent_at DESC
+                               LIMIT 100""", (site_id,))
+                rows = [dict(r) for r in (cur.fetchall() or [])]
+                cur.execute("""SELECT * FROM business_send_queue
+                               WHERE site_id = %s AND status <> 'sent'
+                               ORDER BY id DESC LIMIT 50""", (site_id,))
+                queue = [dict(r) for r in (cur.fetchall() or [])]
+                cur.execute("""SELECT metric, comparator, limit_value, units,
+                                      label, is_customized
+                               FROM business_rules WHERE site_id = %s
+                                 AND enabled ORDER BY id""", (site_id,))
+                rules = [dict(r) for r in (cur.fetchall() or [])]
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e)[:140]}), 500
+    return jsonify({"ok": True, "log": rows, "queue": queue, "rules": rules})
+
+
+@app.post("/api/v1/biz/run-now")
+def biz_run_now():
+    """Evaluate and compose for one site immediately, without waiting for
+    the decision hour. Shows exactly what would go out."""
+    user = _get_current_user()
+    if not user or not _is_sales_rep(user):
+        return jsonify({"ok": False, "error": "not-authorized"}), 403
+    b = request.get_json(silent=True) or {}
+    try:
+        site_id = int(b.get("site_id") or 0)
+    except Exception:
+        return jsonify({"ok": False, "error": "bad-site"}), 400
+    try:
+        with db() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT * FROM business_sites WHERE id = %s",
+                            (site_id,))
+                row = cur.fetchone()
+                if not row:
+                    return jsonify({"ok": False, "error": "not-found"}), 404
+                site = dict(row)
+                cur.execute("SELECT * FROM business_rules WHERE site_id = %s "
+                            "AND enabled", (site_id,))
+                rules = [dict(r) for r in (cur.fetchall() or [])]
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e)[:140]}), 500
+    if not rules:
+        return jsonify({"ok": False, "error": "no-rules"}), 400
+
+    try:
+        tz = ZoneInfo(site.get("tz_name") or "America/Chicago")
+    except Exception:
+        tz = ZoneInfo("America/Chicago")
+    ymd = datetime.now(tz).strftime("%Y-%m-%d")
+    ev = _biz_evaluate(site, rules, ymd)
+    if not ev:
+        return jsonify({"ok": False, "error": "no-forecast",
+                        "message": "No forecast came back for that grid "
+                                   "cell just now."}), 502
+    nxt = (_biz_next_impact(site, rules, ymd)
+           if ev["state"] == _BIZ_STATE_BELOW else None)
+    body = _biz_compose_brief(site, ev, _biz_summary(site), nxt)
+    return jsonify({"ok": True, "ymd": ymd, "state": ev["state"],
+                    "body": body, "crossings": ev["crossings"],
+                    "would_send_to": [
+                        {"to": p.get("phone") or p.get("email"),
+                         "role": p.get("seat_role")}
+                        for p in _biz_recipients(site_id)],
+                    "sending_on": _BIZ_SENDING_ENABLED})
 
 
 @app.get("/api/v1/outreach/contacts")
