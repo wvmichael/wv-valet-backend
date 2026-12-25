@@ -221,7 +221,7 @@ ROSIE_MISSED_BRIEF_ALERTS_ENABLED = (
 
 # Backend build identity (July 2026). Bumped with every shipped app.py so
 # the Command Center's version light can prove what's actually deployed.
-BACKEND_BUILD = "0702-374"
+BACKEND_BUILD = "0702-375"
 
 # Resend key as a module-level name (July 24, 2026). Two email senders,
 # team invites and Crew welcome emails, referenced this bare name but it
@@ -52552,6 +52552,10 @@ def _biz_compose_digest(parts: list) -> str:
              if any(p["ev"]["state"] == _BIZ_STATE_ALERT for p in parts)
              else _BIZ_STATE_BELOW)
     out = [f"{_BIZ_STATE_WORDS[worst]} across your sites."]
+    # Crossed sites first. With six sites the one that matters must not
+    # be fourth down the message because of the order they were added.
+    rank = {_BIZ_STATE_ALERT: 0, _BIZ_STATE_BELOW: 1}
+    parts = sorted(parts, key=lambda p: rank.get(p["ev"]["state"], 9))
     for p in parts:
         site, ev = p["site"], p["ev"]
         where = site.get("site_name") or site.get("address", "").split(",")[0]
