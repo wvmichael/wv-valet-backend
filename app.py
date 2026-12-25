@@ -221,7 +221,7 @@ ROSIE_MISSED_BRIEF_ALERTS_ENABLED = (
 
 # Backend build identity (July 2026). Bumped with every shipped app.py so
 # the Command Center's version light can prove what's actually deployed.
-BACKEND_BUILD = "0702-376"
+BACKEND_BUILD = "0702-377"
 
 # Resend key as a module-level name (July 24, 2026). Two email senders,
 # team invites and Crew welcome emails, referenced this bare name but it
@@ -13978,7 +13978,7 @@ def _notify_team_warning_map(alert: dict, map_url: str) -> None:
     text = f"Warning graphic ready: {map_url}\n\nCaption: {caption}"
     for addr in recipients:
         try:
-            _send_email(addr, subject, html, text)
+            _send_user_email(addr, subject, html, text)
         except Exception as e:
             print(f"[warn-map] notify to {addr} failed: {e!r}", flush=True)
 
@@ -52653,7 +52653,9 @@ def _biz_deliver_one(target: str, channel: str, body: str) -> bool:
     try:
         if channel == "sms":
             return bool(send_sms(target, body))
-        return bool(send_email(target, "Your weather brief", body))
+        _send_user_email(target, "Your weather brief",
+                         f"<pre>{_html_escape(body)}</pre>", body)
+        return True
     except Exception as e:
         print(f"[biz] send failed to {target}: {e!r}", flush=True)
         return False
@@ -52713,12 +52715,19 @@ def _biz_retry_pass() -> int:
                     elif attempts >= len(_BIZ_RETRY_BACKOFF_MIN):
                         cur.execute("UPDATE business_send_queue SET status='dead',"
                                     " attempts=%s WHERE id=%s", (attempts, r["id"]))
-                        _biz_alarm(
-                            f"Could not deliver a brief to {r['target']} after "
-                            f"{attempts} tries. Site {r.get('site_id')}, "
-                            f"key {r.get('brief_key')}. The customer has had "
-                            f"silence, which in this product reads as a quiet "
-                            f"morning.")
+                        if r.get("kind") == "alarm":
+                            # Do not alarm about a failed alarm, or this
+                            # loops. The log line already carries it.
+                            print(f"[biz][ALARM] gave up emailing ops after "
+                                  f"{attempts} tries: {r['body'][:160]}",
+                                  flush=True)
+                        else:
+                            _biz_alarm(
+                                f"Could not deliver a brief to {r['target']} "
+                                f"after {attempts} tries. Site "
+                                f"{r.get('site_id')}, key {r.get('brief_key')}. "
+                                f"The customer has had silence, which in this "
+                                f"product reads as a quiet morning.")
                     else:
                         cur.execute("""UPDATE business_send_queue
                                        SET attempts=%s, next_try_at=%s
@@ -52731,16 +52740,31 @@ def _biz_retry_pass() -> int:
     return done
 
 
-def _biz_alarm(message: str) -> None:
+def _biz_alarm(message: str, key: str = None) -> None:
     """Tell our own team. Never the customer: they are already getting
-    silence and a second confusing message does not help them."""
+    silence and a second confusing message does not help them.
+
+    The email goes through the same retry queue as everything else. The
+    unique index means the missed row is written once and never
+    revisited, so if this send failed and were swallowed, the alarm
+    about a lost message would itself be lost. That is the same bug one
+    level up.
+    """
     print(f"[biz][ALARM] {message}", flush=True)
+    to = os.environ.get("WV_OPS_EMAIL", "").strip()
+    if not to:
+        return          # the log line is the record either way
+    ok = False
     try:
-        to = os.environ.get("WV_OPS_EMAIL", "").strip()
-        if to:
-            send_email(to, "WeatherValet: a brief was not delivered", message)
-    except Exception:
-        pass
+        _send_user_email(to, "WeatherValet: a brief was not delivered",
+                         f"<pre>{_html_escape(message)}</pre>", message)
+        ok = True
+    except Exception as e:
+        print(f"[biz] alarm email raised: {e!r}", flush=True)
+    if not ok:
+        _biz_queue_retry(None, key or f"alarm:{int(time.time())}",
+                         "alarm", message, to, "email",
+                         "alarm email failed")
 
 
 def _biz_deadman_pass() -> int:
@@ -52804,7 +52828,7 @@ def _biz_deadman_pass() -> int:
             missing += 1
             _biz_alarm(f"No brief for site {s['id']} ({where}) on {ymd}. "
                        f"Their decision hour was {hour}:00 and nothing "
-                       f"was sent.")
+                       f"was sent.", key=f"missed:{s['id']}:{ymd}")
     except Exception as e:
         print(f"[biz] deadman failed: {e!r}", flush=True)
     return missing
@@ -54980,7 +55004,7 @@ def _auto_relay_warning(alert: dict, affected: list) -> int:
                 print(f"[severe-relay] sms failed user={sub['user_id']}: {e!r}", flush=True)
         if not delivered and sub.get("email"):
             try:
-                _send_email(sub["email"], f"WeatherValet Alert: {alert.get('event')}",
+                _send_user_email(sub["email"], f"WeatherValet Alert: {alert.get('event')}",
                             f"<p>{_html_escape(body)}</p>", body)
                 delivered = True
             except Exception as e:
@@ -55053,7 +55077,7 @@ def _send_relay_expiry_notices(active_ids: set) -> None:
                 print(f"[severe-relay] expiry sms failed user={r['user_id']}: {e!r}", flush=True)
         if not delivered and r.get("email"):
             try:
-                _send_email(r["email"], "WeatherValet Alert update",
+                _send_user_email(r["email"], "WeatherValet Alert update",
                             f"<p>{_html_escape(body)}</p>", body)
                 delivered = True
             except Exception as e:
@@ -68162,7 +68186,7 @@ def met_send_welcome(sub_id: int):
                                 and email.endswith("@sms-signup.weathervalet.ai"))
     if real_email:
         try:
-            _send_email(email, f"Welcome to WeatherValet from Meteorologist {met_name}",
+            _send_user_email(email, f"Welcome to WeatherValet from Meteorologist {met_name}",
                         f"<p>{_html_escape(body)}</p>", body)
             sent_email = True
         except Exception as e:
