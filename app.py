@@ -221,7 +221,7 @@ ROSIE_MISSED_BRIEF_ALERTS_ENABLED = (
 
 # Backend build identity (July 2026). Bumped with every shipped app.py so
 # the Command Center's version light can prove what's actually deployed.
-BACKEND_BUILD = "0702-369"
+BACKEND_BUILD = "0702-370"
 
 # Resend key as a module-level name (July 24, 2026). Two email senders,
 # team invites and Crew welcome emails, referenced this bare name but it
@@ -25411,6 +25411,14 @@ Joe Hartman,em@sheridancountyks.gov,Emergency Manager,Sheridan County,Sheridan,e
     </div>
     <div id=imp-out></div>
   </details>
+  <div class=imp style="margin-top:12px">
+    <p style="margin-top:0"><b>Check for existing customers.</b> Looks at every
+    contact against your subscriber list, by address and by work domain, and
+    takes anyone who already pays you out of the sequence. Worth running before
+    any campaign, because customers arrive after lists are loaded.</p>
+    <button id=rescan-go>Check now</button>
+    <div id=rescan-out></div>
+  </div>
   <div class=note><b>Five a day, in total.</b> Not five each. Outreach stops
   entirely on a day with active warnings, because subscriber briefs and
   alerts share the same daily allowance and that is the day they matter most.
@@ -25561,6 +25569,22 @@ _OUTREACH_SCRIPT = """<script>
   });
   ["f-county","f-cat","f-who"].forEach(function(id){
     document.getElementById(id).addEventListener("change", load);
+  });
+  document.getElementById("rescan-go").addEventListener("click", function(){
+    var out = document.getElementById("rescan-out");
+    out.innerHTML = "<div class=ok>Checking...</div>";
+    post("/api/v1/outreach/rescan-customers").then(function(j){
+      if(!j || !j.ok){
+        out.innerHTML = "<div class=err>That did not work.</div>";
+        return;
+      }
+      out.innerHTML = "<div class=ok>" + (j.changed
+        ? j.changed + " contact" + (j.changed === 1 ? "" : "s") +
+          " changed. Anyone who already pays you is now out of the sequence."
+        : "Nothing changed. No contact on this list is already a customer.") +
+        "</div>";
+      load();
+    });
   });
   document.getElementById("imp-go").addEventListener("click", function(){
     var out = document.getElementById("imp-out");
