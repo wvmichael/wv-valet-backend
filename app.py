@@ -221,7 +221,7 @@ ROSIE_MISSED_BRIEF_ALERTS_ENABLED = (
 
 # Backend build identity (July 2026). Bumped with every shipped app.py so
 # the Command Center's version light can prove what's actually deployed.
-BACKEND_BUILD = "0702-375"
+BACKEND_BUILD = "0702-376"
 
 # Resend key as a module-level name (July 24, 2026). Two email senders,
 # team invites and Crew welcome emails, referenced this bare name but it
@@ -3359,6 +3359,13 @@ ALTER TABLE sentry_subscribers ADD COLUMN IF NOT EXISTS muted_groups TEXT;
             ALTER TABLE business_brief_log ADD COLUMN IF NOT EXISTS meta TEXT;
             CREATE INDEX IF NOT EXISTS idx_business_brief_log_key
                 ON business_brief_log(brief_key);
+            -- Partial, because this table legitimately holds several
+            -- rows a day for one site: a brief plus up to three
+            -- deltas. Only the dead man's "missed" row must be unique,
+            -- so the database refuses a duplicate alarm rather than a
+            -- prior SELECT hoping nothing raced it.
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_business_missed_once
+                ON business_brief_log(site_id, ymd) WHERE kind = 'missed';
             ALTER TABLE outreach_campaigns ADD COLUMN IF NOT EXISTS email1_hook TEXT;
             ALTER TABLE outreach_campaigns ADD COLUMN IF NOT EXISTS email2_quote TEXT;
             ALTER TABLE outreach_campaigns ADD COLUMN IF NOT EXISTS email2_quoted_at TEXT;
@@ -52771,19 +52778,33 @@ def _biz_deadman_pass() -> int:
                                      AND kind = 'brief'""", (s["id"], ymd))
                     if cur.fetchone():
                         continue
-                    # Alarm once per site per day, not every tick.
-                    cur.execute("""SELECT 1 FROM business_brief_log
-                                   WHERE site_id = %s AND ymd = %s
-                                     AND kind = 'missed'""", (s["id"], ymd))
-                    if cur.fetchone():
-                        continue
+                    # Once-a-day is enforced by a unique index below,
+                    # not by looking first and hoping.
+            where = s.get("site_name") or s.get("address")
+            took = False
+            try:
+                with db() as conn:
+                    with conn.cursor() as cur:
+                        cur.execute("""INSERT INTO business_brief_log
+                                       (site_id, ymd, kind, body, sent_at,
+                                        recipients, reason)
+                                       VALUES (%s,%s,'missed',%s,%s,'[]',
+                                               'dead man check')
+                                       ON CONFLICT DO NOTHING
+                                       RETURNING id""",
+                                    (s["id"], ymd,
+                                     f"No brief was produced for {where} "
+                                     f"by {hour + 1}:00 local.",
+                                     int(time.time() * 1000)))
+                        took = cur.fetchone() is not None
+            except Exception as e:
+                print(f"[biz] missed row failed: {e!r}", flush=True)
+            if not took:
+                continue          # somebody else already raised this one
             missing += 1
-            _biz_log(s["id"], ymd, "missed", None,
-                     f"No brief was produced for {s.get('site_name') or s.get('address')} "
-                     f"by {hour + 1}:00 local.", [], "dead man check")
-            _biz_alarm(f"No brief for site {s['id']} "
-                       f"({s.get('site_name') or s.get('address')}) on {ymd}. "
-                       f"Their decision hour was {hour}:00 and nothing was sent.")
+            _biz_alarm(f"No brief for site {s['id']} ({where}) on {ymd}. "
+                       f"Their decision hour was {hour}:00 and nothing "
+                       f"was sent.")
     except Exception as e:
         print(f"[biz] deadman failed: {e!r}", flush=True)
     return missing
