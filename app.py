@@ -221,7 +221,7 @@ ROSIE_MISSED_BRIEF_ALERTS_ENABLED = (
 
 # Backend build identity (July 2026). Bumped with every shipped app.py so
 # the Command Center's version light can prove what's actually deployed.
-BACKEND_BUILD = "0702-373"
+BACKEND_BUILD = "0702-374"
 
 # Resend key as a module-level name (July 24, 2026). Two email senders,
 # team invites and Crew welcome emails, referenced this bare name but it
@@ -1406,6 +1406,18 @@ CREATE TABLE IF NOT EXISTS business_seats (
     phone           TEXT,
     email           TEXT,
     wants           TEXT NOT NULL DEFAULT 'all',  -- all | alerts_only
+    -- owner manages billing, seats and thresholds. editor can change
+    -- thresholds and read the log. viewer receives and reads, nothing
+    -- more. A foreman should not be able to move the line the whole
+    -- crew is judged against.
+    seat_role       TEXT NOT NULL DEFAULT 'viewer',
+    -- Offboarding is enforced on the send path, not by remembering to
+    -- delete a row. Somebody who left in March must stop receiving
+    -- messages that morning, and we must be able to say who removed
+    -- them and when.
+    active          BOOLEAN NOT NULL DEFAULT TRUE,
+    removed_at      BIGINT,
+    removed_by      TEXT,
     created_at      BIGINT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_business_seats_site ON business_seats(site_id);
@@ -1440,8 +1452,42 @@ CREATE TABLE IF NOT EXISTS business_brief_log (
     met_name        TEXT,
     sent_at         BIGINT NOT NULL,
     recipients      TEXT,                 -- JSON: who, which channel, status
-    reason          TEXT                  -- why a delta went out
+    reason          TEXT,                 -- why a delta went out
+    -- One digest covering several sites writes a row per site sharing
+    -- this key, so per-site history survives and the digest is still
+    -- reconstructable. A delta carries its morning brief's key, so an
+    -- update reads as a follow-on rather than a contradiction.
+    brief_key       TEXT,
+    parent_key      TEXT,
+    -- Structured metadata beside the body, never instead of it. The
+    -- rendered text is immutable: a December log says "your line is
+    -- 15F" even after they change it to 12 in January, and that is
+    -- the whole reason the record is worth anything.
+    meta            TEXT
 );
+-- The index on brief_key lives with the migrations below, not here:
+-- on a database that already has this table, the column arrives by
+-- ALTER and an index declared up here would run first and fail.
+
+-- A failed send is an event, not an ending. Silence is meaningful in
+-- this product, so a carrier drop must never be allowed to look like
+-- a quiet morning.
+CREATE TABLE IF NOT EXISTS business_send_queue (
+    id              SERIAL PRIMARY KEY,
+    site_id         INTEGER,
+    brief_key       TEXT NOT NULL,
+    kind            TEXT NOT NULL,
+    body            TEXT NOT NULL,
+    target          TEXT NOT NULL,
+    channel         TEXT NOT NULL,        -- sms | email
+    attempts        INTEGER NOT NULL DEFAULT 0,
+    next_try_at     BIGINT NOT NULL,
+    status          TEXT NOT NULL DEFAULT 'pending',  -- pending|sent|dead
+    last_error      TEXT,
+    created_at      BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_business_send_queue_due
+    ON business_send_queue(next_try_at) WHERE status = 'pending';
 CREATE INDEX IF NOT EXISTS idx_business_brief_log_site
     ON business_brief_log(site_id, sent_at DESC);
 
@@ -3304,6 +3350,15 @@ ALTER TABLE sentry_subscribers ADD COLUMN IF NOT EXISTS muted_groups TEXT;
             ALTER TABLE business_sites ADD COLUMN IF NOT EXISTS starts_on TEXT;
             ALTER TABLE business_sites ADD COLUMN IF NOT EXISTS ends_on TEXT;
             ALTER TABLE business_sites ADD COLUMN IF NOT EXISTS route_points TEXT;
+            ALTER TABLE business_seats ADD COLUMN IF NOT EXISTS seat_role TEXT NOT NULL DEFAULT 'viewer';
+            ALTER TABLE business_seats ADD COLUMN IF NOT EXISTS active BOOLEAN NOT NULL DEFAULT TRUE;
+            ALTER TABLE business_seats ADD COLUMN IF NOT EXISTS removed_at BIGINT;
+            ALTER TABLE business_seats ADD COLUMN IF NOT EXISTS removed_by TEXT;
+            ALTER TABLE business_brief_log ADD COLUMN IF NOT EXISTS brief_key TEXT;
+            ALTER TABLE business_brief_log ADD COLUMN IF NOT EXISTS parent_key TEXT;
+            ALTER TABLE business_brief_log ADD COLUMN IF NOT EXISTS meta TEXT;
+            CREATE INDEX IF NOT EXISTS idx_business_brief_log_key
+                ON business_brief_log(brief_key);
             ALTER TABLE outreach_campaigns ADD COLUMN IF NOT EXISTS email1_hook TEXT;
             ALTER TABLE outreach_campaigns ADD COLUMN IF NOT EXISTS email2_quote TEXT;
             ALTER TABLE outreach_campaigns ADD COLUMN IF NOT EXISTS email2_quoted_at TEXT;
@@ -52461,14 +52516,84 @@ _BIZ_SENDING_ENABLED = os.environ.get("WV_BUSINESS_SENDING", "").strip() == "on"
 
 
 def _biz_recipients(site_id: int) -> list:
+    """Live seats only. Offboarding is enforced here, on the send path,
+    rather than by anyone remembering to delete a row."""
     try:
         with db() as conn:
             with conn.cursor() as cur:
-                cur.execute("SELECT name, role, phone, email, wants "
-                            "FROM business_seats WHERE site_id = %s", (site_id,))
+                cur.execute("SELECT id, name, seat_role, phone, email, wants "
+                            "FROM business_seats "
+                            "WHERE site_id = %s AND active", (site_id,))
                 return [dict(r) for r in (cur.fetchall() or [])]
     except Exception:
         return []
+
+
+def _biz_seat_key(p: dict) -> str:
+    """One person, however many sites they watch. Matched on the phone
+    or address we would send to, since that is what decides whether
+    they get one message or four."""
+    return (_phone_last10(p.get("phone"))
+            or (p.get("email") or "").strip().lower()
+            or f"seat:{p.get('id')}")
+
+
+def _biz_compose_digest(parts: list) -> str:
+    """One message covering several sites.
+
+    An athletic director with a golf course, a home field and a bus
+    barn gets one message at four in the morning, not three. The worst
+    state leads, then each site on its own line, each still judged
+    against its own numbers.
+    """
+    if len(parts) == 1:
+        return parts[0]["body"]
+    worst = (_BIZ_STATE_ALERT
+             if any(p["ev"]["state"] == _BIZ_STATE_ALERT for p in parts)
+             else _BIZ_STATE_BELOW)
+    out = [f"{_BIZ_STATE_WORDS[worst]} across your sites."]
+    for p in parts:
+        site, ev = p["site"], p["ev"]
+        where = site.get("site_name") or site.get("address", "").split(",")[0]
+        if ev["crossings"]:
+            for c in ev["crossings"]:
+                out.append(
+                    f"{where}: {_biz_metric_words(c['metric'])} "
+                    f"{_biz_fmt(c['metric'], c['reach'])} around "
+                    f"{_biz_hour_words(c['at'], site.get('tz_name'))}. "
+                    f"Your line is "
+                    f"{_biz_fmt(c['metric'], c['limit'], bare=True)}.")
+        else:
+            out.append(f"{where}: nothing crosses a line.")
+    if any((p["site"].get("coverage_mode") or "automated_only")
+           == "automated_only" for p in parts):
+        out.append("Automated from National Weather Service data, "
+                   "not reviewed by a Meteorologist.")
+    return "\n".join(out)
+
+
+def _biz_log_full(site_id: int, ymd: str, kind: str, state: str, body: str,
+                  recipients: list, reason=None, brief_key=None,
+                  meta=None, parent_key=None) -> None:
+    """The record, with structured metadata beside the rendered text and
+    never instead of it. The body is written once and never rewritten:
+    a December row still reads "your line is 15F" after they change it
+    to 12 in January, which is the only reason the log is worth
+    anything to somebody defending a decision."""
+    try:
+        with db() as conn:
+            with conn.cursor() as cur:
+                cur.execute("""INSERT INTO business_brief_log
+                               (site_id, ymd, kind, state, body, sent_at,
+                                recipients, reason, brief_key, parent_key, meta)
+                               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+                            (site_id, ymd, kind, state, body,
+                             int(time.time() * 1000),
+                             json.dumps(recipients or []), reason,
+                             brief_key, parent_key,
+                             json.dumps(meta) if meta else None))
+    except Exception as e:
+        print(f"[biz] log failed for site {site_id}: {e!r}", flush=True)
 
 
 def _biz_log(site_id: int, ymd: str, kind: str, state: str, body: str,
@@ -52490,54 +52615,212 @@ def _biz_log(site_id: int, ymd: str, kind: str, state: str, body: str,
         print(f"[biz] log failed for site {site_id}: {e!r}", flush=True)
 
 
-def _biz_send(site: dict, body: str) -> list:
-    """Deliver to the owner and every seat. Returns who got what."""
+# Short backoff, then we stop trying and tell somebody. A brief that
+# arrives forty minutes late is still useful at a four o'clock call;
+# one that arrives at noon is not.
+_BIZ_RETRY_BACKOFF_MIN = (1, 3, 7)
+
+
+def _biz_queue_retry(site_id, brief_key, kind, body, target, channel, err):
+    now = int(time.time() * 1000)
+    try:
+        with db() as conn:
+            with conn.cursor() as cur:
+                cur.execute("""INSERT INTO business_send_queue
+                               (site_id, brief_key, kind, body, target,
+                                channel, attempts, next_try_at, last_error,
+                                created_at)
+                               VALUES (%s,%s,%s,%s,%s,%s,0,%s,%s,%s)""",
+                            (site_id, brief_key, kind, body, target, channel,
+                             now + _BIZ_RETRY_BACKOFF_MIN[0] * 60000,
+                             str(err)[:200], now))
+    except Exception as e:
+        print(f"[biz] could not queue a retry: {e!r}", flush=True)
+
+
+def _biz_deliver_one(target: str, channel: str, body: str) -> bool:
+    try:
+        if channel == "sms":
+            return bool(send_sms(target, body))
+        return bool(send_email(target, "Your weather brief", body))
+    except Exception as e:
+        print(f"[biz] send failed to {target}: {e!r}", flush=True)
+        return False
+
+
+def _biz_send_to(people: list, body: str, brief_key: str,
+                 site_id=None, kind="brief") -> list:
+    """Deliver to a list of seats. A failure is queued, never dropped.
+
+    Silence means something in this product, so a carrier drop must
+    never be allowed to look like a quiet morning.
+    """
     out = []
-    for p in _biz_recipients(site["id"]):
-        if not _BIZ_SENDING_ENABLED:
-            out.append({"to": p.get("phone") or p.get("email"),
-                        "role": p.get("role"), "status": "held, sending is off"})
+    for p in people:
+        target = (p.get("phone") or "").strip() or (p.get("email") or "").strip()
+        if not target:
             continue
-        ok = False
-        if p.get("phone"):
-            ok = bool(send_sms(p["phone"], body))
-        elif p.get("email"):
-            ok = bool(send_email(p["email"], "Your weather brief", body))
-        out.append({"to": p.get("phone") or p.get("email"),
-                    "role": p.get("role"),
-                    "status": "sent" if ok else "failed"})
+        channel = "sms" if (p.get("phone") or "").strip() else "email"
+        if not _BIZ_SENDING_ENABLED:
+            out.append({"to": target, "role": p.get("seat_role"),
+                        "channel": channel, "status": "held, sending is off"})
+            continue
+        ok = _biz_deliver_one(target, channel, body)
+        if not ok:
+            _biz_queue_retry(site_id, brief_key, kind, body, target,
+                             channel, "first attempt failed")
+        out.append({"to": target, "role": p.get("seat_role"),
+                    "channel": channel,
+                    "status": "sent" if ok else "queued for retry"})
     return out
 
 
+def _biz_retry_pass() -> int:
+    """Work the retry queue. After the last backoff we stop trying and
+    raise it with our own team, because a brief nobody can confirm was
+    delivered is the one case where we must not stay quiet."""
+    if not _BIZ_SENDING_ENABLED:
+        return 0
+    now = int(time.time() * 1000)
+    done = 0
+    try:
+        with db() as conn:
+            with conn.cursor() as cur:
+                cur.execute("""SELECT * FROM business_send_queue
+                               WHERE status = 'pending' AND next_try_at <= %s
+                               ORDER BY id LIMIT 100""", (now,))
+                rows = [dict(r) for r in (cur.fetchall() or [])]
+        for r in rows:
+            ok = _biz_deliver_one(r["target"], r["channel"], r["body"])
+            attempts = int(r["attempts"] or 0) + 1
+            with db() as conn:
+                with conn.cursor() as cur:
+                    if ok:
+                        cur.execute("UPDATE business_send_queue SET status='sent',"
+                                    " attempts=%s WHERE id=%s", (attempts, r["id"]))
+                        done += 1
+                    elif attempts >= len(_BIZ_RETRY_BACKOFF_MIN):
+                        cur.execute("UPDATE business_send_queue SET status='dead',"
+                                    " attempts=%s WHERE id=%s", (attempts, r["id"]))
+                        _biz_alarm(
+                            f"Could not deliver a brief to {r['target']} after "
+                            f"{attempts} tries. Site {r.get('site_id')}, "
+                            f"key {r.get('brief_key')}. The customer has had "
+                            f"silence, which in this product reads as a quiet "
+                            f"morning.")
+                    else:
+                        cur.execute("""UPDATE business_send_queue
+                                       SET attempts=%s, next_try_at=%s
+                                       WHERE id=%s""",
+                                    (attempts,
+                                     now + _BIZ_RETRY_BACKOFF_MIN[attempts] * 60000,
+                                     r["id"]))
+    except Exception as e:
+        print(f"[biz] retry pass failed: {e!r}", flush=True)
+    return done
+
+
+def _biz_alarm(message: str) -> None:
+    """Tell our own team. Never the customer: they are already getting
+    silence and a second confusing message does not help them."""
+    print(f"[biz][ALARM] {message}", flush=True)
+    try:
+        to = os.environ.get("WV_OPS_EMAIL", "").strip()
+        if to:
+            send_email(to, "WeatherValet: a brief was not delivered", message)
+    except Exception:
+        pass
+
+
+def _biz_deadman_pass() -> int:
+    """Independent check that today's briefs actually exist.
+
+    The retry queue only catches sends that got far enough to fail. If
+    the worker dies mid-site, nothing was ever queued and nothing was
+    logged, and the only evidence is an absence. So this looks for the
+    absence directly: every live site whose decision hour passed more
+    than an hour ago should have a brief row for today.
+    """
+    missing = 0
+    try:
+        with db() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT * FROM business_sites WHERE active "
+                            "AND grid_url IS NOT NULL LIMIT 500")
+                sites = [dict(r) for r in (cur.fetchall() or [])]
+        for s in sites:
+            try:
+                tz = ZoneInfo(s.get("tz_name") or "America/Chicago")
+            except Exception:
+                tz = ZoneInfo("America/Chicago")
+            now_local = datetime.now(tz)
+            ymd = now_local.strftime("%Y-%m-%d")
+            if not _biz_site_live_on(s, ymd):
+                continue
+            hour = int(s.get("decision_hour") or 4)
+            if now_local.hour < hour + 1:
+                continue          # not yet overdue
+            with db() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("""SELECT 1 FROM business_brief_log
+                                   WHERE site_id = %s AND ymd = %s
+                                     AND kind = 'brief'""", (s["id"], ymd))
+                    if cur.fetchone():
+                        continue
+                    # Alarm once per site per day, not every tick.
+                    cur.execute("""SELECT 1 FROM business_brief_log
+                                   WHERE site_id = %s AND ymd = %s
+                                     AND kind = 'missed'""", (s["id"], ymd))
+                    if cur.fetchone():
+                        continue
+            missing += 1
+            _biz_log(s["id"], ymd, "missed", None,
+                     f"No brief was produced for {s.get('site_name') or s.get('address')} "
+                     f"by {hour + 1}:00 local.", [], "dead man check")
+            _biz_alarm(f"No brief for site {s['id']} "
+                       f"({s.get('site_name') or s.get('address')}) on {ymd}. "
+                       f"Their decision hour was {hour}:00 and nothing was sent.")
+    except Exception as e:
+        print(f"[biz] deadman failed: {e!r}", flush=True)
+    return missing
+
+
 def _biz_brief_pass() -> int:
-    """Once an hour: any site whose decision hour has arrived gets its
-    brief, and any site whose day has materially changed gets told."""
+    """Once an hour. Evaluate every live site, then send one message per
+    PERSON rather than one per site, so an athletic director with three
+    places to watch gets one message at four in the morning."""
+    _biz_retry_pass()
     sent = 0
     try:
         with db() as conn:
             with conn.cursor() as cur:
                 cur.execute("SELECT * FROM business_sites WHERE active "
                             "AND grid_url IS NOT NULL ORDER BY id LIMIT 500")
-                # Date-limited sites are filtered per day below, not
-                # here, because "today" depends on each site's own zone.
                 sites = [dict(r) for r in (cur.fetchall() or [])]
     except Exception as e:
         print(f"[biz] site query failed: {e!r}", flush=True)
         return 0
 
+    # person -> {parts, kind, reason}. A site only joins the digest if
+    # its own decision hour has arrived, so two crews on different
+    # schedules are not dragged onto one clock.
+    bundles = {}
     for site in sites:
         try:
             tz = ZoneInfo(site.get("tz_name") or "America/Chicago")
-            now_local = datetime.now(tz)
-            ymd = now_local.strftime("%Y-%m-%d")
+        except Exception:
+            tz = ZoneInfo("America/Chicago")
+        now_local = datetime.now(tz)
+        ymd = now_local.strftime("%Y-%m-%d")
+        try:
+            if not _biz_site_live_on(site, ymd):
+                continue
             with db() as conn:
                 with conn.cursor() as cur:
-                    cur.execute("SELECT * FROM business_rules WHERE site_id = %s "
-                                "AND enabled", (site["id"],))
+                    cur.execute("SELECT * FROM business_rules "
+                                "WHERE site_id = %s AND enabled", (site["id"],))
                     rules = [dict(r) for r in (cur.fetchall() or [])]
             if not rules:
-                continue
-            if not _biz_site_live_on(site, ymd):
                 continue
             ev = _biz_evaluate(site, rules, ymd)
             if not ev:
@@ -52571,67 +52854,70 @@ def _biz_brief_pass() -> int:
                                 (site["id"], ymd, ev["state"],
                                  json.dumps(ev["crossings"]), ev["state"],
                                  int(time.time() * 1000)))
-
-            already = False
-            with db() as conn:
-                with conn.cursor() as cur:
-                    cur.execute("""SELECT 1 FROM business_brief_log
+                    cur.execute("""SELECT kind, brief_key FROM business_brief_log
                                    WHERE site_id = %s AND ymd = %s
-                                     AND kind = 'brief'""", (site["id"], ymd))
-                    already = bool(cur.fetchone())
+                                     AND kind IN ('brief','delta')""",
+                                (site["id"], ymd))
+                    logged = [dict(r) for r in (cur.fetchall() or [])]
+            had_brief = any(r["kind"] == "brief" for r in logged)
+            parent = next((r["brief_key"] for r in logged
+                           if r["kind"] == "brief"), None)
+            deltas = sum(1 for r in logged if r["kind"] == "delta")
 
-            if not already:
+            kind = reason = None
+            if not had_brief:
                 if now_local.hour < int(site.get("decision_hour") or 4):
                     continue
-                nxt = (_biz_next_impact(site, rules, ymd)
-                       if ev["state"] == _BIZ_STATE_BELOW else None)
-                body = _biz_compose_brief(site, ev, _biz_summary(site), nxt)
-                _biz_log(site["id"], ymd, "brief", ev["state"], body,
-                         _biz_send(site, body))
-                sent += 1
-                continue
+                kind = "brief"
+            else:
+                reason = _biz_delta_reason(
+                    prev, ev, int(site.get("decision_hour") or 4),
+                    site.get("tz_name"))
+                if not reason or deltas >= 3:
+                    continue
+                kind = "delta"
 
-            # The optional night-before look at tomorrow, for anyone who
-            # staffs crews in the evening rather than at the crack of it.
-            ph = site.get("preview_hour")
-            if ph is not None and now_local.hour >= int(ph):
-                tmr = (now_local + timedelta(days=1)).strftime("%Y-%m-%d")
-                with db() as conn:
-                    with conn.cursor() as cur:
-                        cur.execute("""SELECT 1 FROM business_brief_log
-                                       WHERE site_id = %s AND ymd = %s
-                                         AND kind = 'preview'""",
-                                    (site["id"], tmr))
-                        done = bool(cur.fetchone())
-                if not done:
-                    ev_t = _biz_evaluate(site, rules, tmr)
-                    if ev_t:
-                        body = _biz_compose_brief(site, ev_t, tomorrow=True)
-                        _biz_log(site["id"], tmr, "preview", ev_t["state"],
-                                 body, _biz_send(site, body))
-                        sent += 1
-                        continue
-
-            # The brief has gone. Only a real change earns a second one.
-            reason = _biz_delta_reason(prev, ev,
-                                       int(site.get("decision_hour") or 4),
-                                       site.get("tz_name"))
-            if not reason:
-                continue
-            with db() as conn:
-                with conn.cursor() as cur:
-                    cur.execute("""SELECT COUNT(*) AS n FROM business_brief_log
-                                   WHERE site_id = %s AND ymd = %s
-                                     AND kind = 'delta'""", (site["id"], ymd))
-                    n = int((cur.fetchone() or {}).get("n") or 0)
-            if n >= 3:          # a jittery forecast must not spam a crew
-                continue
-            body = (f"Update: {reason}.\n" + _biz_compose_brief(site, ev))
-            _biz_log(site["id"], ymd, "delta", ev["state"], body,
-                     _biz_send(site, body), reason)
-            sent += 1
+            for p in _biz_recipients(site["id"]):
+                k = _biz_seat_key(p)
+                b = bundles.setdefault(
+                    k, {"person": p, "parts": [], "kind": kind,
+                        "reason": reason, "ymd": ymd})
+                b["parts"].append({"site": site, "ev": ev, "rules": rules})
+                # A real change outranks a routine brief in one bundle.
+                if kind == "delta" and b["kind"] != "delta":
+                    b["kind"], b["reason"] = "delta", reason
         except Exception as e:
             print(f"[biz] site {site.get('id')} failed: {e!r}", flush=True)
+
+    for key, b in bundles.items():
+        try:
+            parts, kind = b["parts"], b["kind"]
+            brief_key = f"{b['ymd']}:{kind}:{key}:{int(time.time())}"
+            if len(parts) == 1:
+                site, ev = parts[0]["site"], parts[0]["ev"]
+                nxt = (_biz_next_impact(site, parts[0]["rules"], b["ymd"])
+                       if ev["state"] == _BIZ_STATE_BELOW and kind == "brief"
+                       else None)
+                body = _biz_compose_brief(site, ev, _biz_summary(site), nxt)
+            else:
+                body = _biz_compose_digest(parts)
+            if kind == "delta" and b.get("reason"):
+                body = f"Update: {b['reason']}.\n" + body
+            got = _biz_send_to([b["person"]], body, brief_key,
+                               parts[0]["site"]["id"], kind)
+            meta = {"site_ids": [p["site"]["id"] for p in parts],
+                    "states": {str(p["site"]["id"]): p["ev"]["state"]
+                               for p in parts},
+                    "seat_role": b["person"].get("seat_role")}
+            for p in parts:
+                _biz_log_full(p["site"]["id"], b["ymd"], kind,
+                              p["ev"]["state"], body, got, b.get("reason"),
+                              brief_key, meta)
+            sent += 1
+        except Exception as e:
+            print(f"[biz] bundle {key} failed: {e!r}", flush=True)
+
+    _biz_deadman_pass()
     if sent:
         print(f"[biz] {sent} messages", flush=True)
     return sent
