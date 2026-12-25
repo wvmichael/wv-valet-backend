@@ -221,7 +221,7 @@ ROSIE_MISSED_BRIEF_ALERTS_ENABLED = (
 
 # Backend build identity (July 2026). Bumped with every shipped app.py so
 # the Command Center's version light can prove what's actually deployed.
-BACKEND_BUILD = "0702-370"
+BACKEND_BUILD = "0702-373"
 
 # Resend key as a module-level name (July 24, 2026). Two email senders,
 # team invites and Crew welcome emails, referenced this bare name but it
@@ -1325,6 +1325,125 @@ CREATE TABLE IF NOT EXISTS sales_rep_nudges (
     rep_slug    TEXT NOT NULL,
     nudged_at   BIGINT NOT NULL
 );
+
+-- ── Business weather (Dec 24, 2026) ──
+-- The product a business pays for: their own lines, checked against
+-- the forecast, delivered to their whole crew at the hour they decide,
+-- and kept as a record afterwards.
+--
+-- Deliberately separate from sentry_subscribers, which is the consumer
+-- product. Nothing here touches the Met Portal.
+CREATE TABLE IF NOT EXISTS business_sites (
+    id              SERIAL PRIMARY KEY,
+    user_id         INTEGER REFERENCES users(id) ON DELETE CASCADE,
+    org_name        TEXT,
+    site_name       TEXT,                 -- "the yard", "Shop 2"
+    address         TEXT NOT NULL,
+    lat             DOUBLE PRECISION NOT NULL,
+    lng             DOUBLE PRECISION NOT NULL,
+    -- The NWS gridpoint URL. This is the cache key: every site inside
+    -- the same 2.5km cell shares one fetch, which is what makes this
+    -- affordable at three hundred customers.
+    grid_url        TEXT,
+    tz_name         TEXT NOT NULL DEFAULT 'America/Chicago',
+    trade           TEXT,                 -- preset key, e.g. snow_ice
+    decision_hour   INTEGER NOT NULL DEFAULT 4,    -- local hour, 0-23
+    quiet_start     INTEGER,
+    quiet_end       INTEGER,
+    -- Optional. A road supervisor staffing crews decides the night
+    -- before, not at four in the morning, so a site can ask for
+    -- tomorrow's state at an evening hour as well.
+    preview_hour    INTEGER,
+    -- A site does not have to be permanent. A golf coach playing at
+    -- Hays on Friday, a crew on a job that ends in March: same object,
+    -- same lines, two dates. Without this, every temporary place has
+    -- to become a permanent one and somebody has to remember to
+    -- delete it.
+    starts_on       TEXT,                 -- YYYY-MM-DD, null = always
+    ends_on         TEXT,
+    -- Phase two. An ordered list of points along a route, so a run to
+    -- Chicago is this same object with more than one coordinate rather
+    -- than a second kind of thing bolted on later.
+    route_points    TEXT,
+    -- automated_only | met_assisted. Set per site so the national
+    -- version works without pretending a Meteorologist is attached.
+    coverage_mode   TEXT NOT NULL DEFAULT 'automated_only',
+    met_user_id     INTEGER,
+    active          BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at      BIGINT NOT NULL,
+    updated_at      BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_business_sites_grid
+    ON business_sites(grid_url) WHERE active;
+
+-- One line the customer cares about. A limit, not a range: dual
+-- min/max at signup confuses people, so a rule is one number and one
+-- direction.
+CREATE TABLE IF NOT EXISTS business_rules (
+    id              SERIAL PRIMARY KEY,
+    site_id         INTEGER NOT NULL REFERENCES business_sites(id) ON DELETE CASCADE,
+    metric          TEXT NOT NULL,        -- temp_min | wind_gust | snow | ice ...
+    comparator      TEXT NOT NULL,        -- 'below' | 'above'
+    limit_value     DOUBLE PRECISION NOT NULL,
+    units           TEXT NOT NULL,
+    label           TEXT,                 -- "where your salt stops working"
+    preset_key      TEXT,                 -- which trade default this came from
+    is_customized   BOOLEAN NOT NULL DEFAULT FALSE,  -- did they move it
+    enabled         BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at      BIGINT NOT NULL,
+    updated_at      BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_business_rules_site
+    ON business_rules(site_id) WHERE enabled;
+
+-- The crew. Without this the owner screenshots our message and
+-- forwards it, which moves the work instead of removing it.
+CREATE TABLE IF NOT EXISTS business_seats (
+    id              SERIAL PRIMARY KEY,
+    site_id         INTEGER NOT NULL REFERENCES business_sites(id) ON DELETE CASCADE,
+    name            TEXT,
+    role            TEXT,                 -- owner | foreman | dispatcher
+    phone           TEXT,
+    email           TEXT,
+    wants           TEXT NOT NULL DEFAULT 'all',  -- all | alerts_only
+    created_at      BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_business_seats_site ON business_seats(site_id);
+
+-- What state the day was in, and why. One row per site per day.
+CREATE TABLE IF NOT EXISTS business_day_state (
+    id              SERIAL PRIMARY KEY,
+    site_id         INTEGER NOT NULL REFERENCES business_sites(id) ON DELETE CASCADE,
+    ymd             TEXT NOT NULL,
+    state           TEXT NOT NULL,        -- 'alert' | 'below'
+    crossings       TEXT,                 -- JSON: which lines, when, what value
+    source_type     TEXT NOT NULL DEFAULT 'nws_api',  -- nws_api | met_override
+    -- When a human disagrees with the machine, keep both. Useful for
+    -- defending the call later and for finding thresholds set wrong.
+    auto_state      TEXT,
+    override_by_user_id INTEGER,
+    override_quote  TEXT,
+    computed_at     BIGINT NOT NULL,
+    UNIQUE (site_id, ymd)
+);
+
+-- The record. This is the thing that makes cancelling painful: what we
+-- said, when we said it, and who it reached.
+CREATE TABLE IF NOT EXISTS business_brief_log (
+    id              SERIAL PRIMARY KEY,
+    site_id         INTEGER NOT NULL REFERENCES business_sites(id) ON DELETE CASCADE,
+    ymd             TEXT NOT NULL,
+    kind            TEXT NOT NULL,        -- 'brief' | 'delta'
+    state           TEXT,
+    body            TEXT NOT NULL,
+    is_met_written  BOOLEAN NOT NULL DEFAULT FALSE,
+    met_name        TEXT,
+    sent_at         BIGINT NOT NULL,
+    recipients      TEXT,                 -- JSON: who, which channel, status
+    reason          TEXT                  -- why a delta went out
+);
+CREATE INDEX IF NOT EXISTS idx_business_brief_log_site
+    ON business_brief_log(site_id, sent_at DESC);
 
 -- ── Weather-led outreach (Dec 24, 2026) ──
 -- The sales portal rebuilt around how Chris actually works: a storm
@@ -3181,6 +3300,10 @@ ALTER TABLE sentry_subscribers ADD COLUMN IF NOT EXISTS zone_checked_at BIGINT;
 ALTER TABLE sentry_subscribers ADD COLUMN IF NOT EXISTS muted_groups TEXT;
             ALTER TABLE sentry_subscribers ADD COLUMN IF NOT EXISTS spc_alert_ymd TEXT;
             ALTER TABLE outreach_contacts ADD COLUMN IF NOT EXISTS customer_match TEXT;
+            ALTER TABLE business_sites ADD COLUMN IF NOT EXISTS preview_hour INTEGER;
+            ALTER TABLE business_sites ADD COLUMN IF NOT EXISTS starts_on TEXT;
+            ALTER TABLE business_sites ADD COLUMN IF NOT EXISTS ends_on TEXT;
+            ALTER TABLE business_sites ADD COLUMN IF NOT EXISTS route_points TEXT;
             ALTER TABLE outreach_campaigns ADD COLUMN IF NOT EXISTS email1_hook TEXT;
             ALTER TABLE outreach_campaigns ADD COLUMN IF NOT EXISTS email2_quote TEXT;
             ALTER TABLE outreach_campaigns ADD COLUMN IF NOT EXISTS email2_quoted_at TEXT;
@@ -48795,6 +48918,7 @@ def _brief_scheduler_loop() -> None:
             _stormline_daily_pass()
             _spc_outlook_pass()
             _outreach_send_pass()
+            _biz_brief_pass()
         except Exception as e:
             print(f"[stormline-daily] tick failed: {e!r}", flush=True)
         try:
@@ -51911,6 +52035,606 @@ def _spc_brief_line(lat: float, lng: float) -> str:
     _level, word = hit
     return ("The Storm Prediction Center has your address in a "
             f"{word} risk for severe storms today.")
+
+
+# ══ Business weather: the forecast ═════════════════════════════════════
+# Built on National Weather Service data. Public domain, no licensing
+# question, and already the source for our alerts.
+#
+# Cached by GRID CELL, not by address. Every site inside the same 2.5km
+# square shares one fetch, so the hundredth customer on a corridor costs
+# nothing. Keyed by coordinates it would be thousands of calls a day.
+
+_BIZ_GRID_CACHE = {}            # grid_url -> (fetched_ms, parsed)
+_BIZ_GRID_TTL_MS = 60 * 60 * 1000
+
+# What we read out of the gridpoint response, and the unit it arrives in.
+# NWS uses UoM codes; degC and mm need converting for an American crew.
+_BIZ_METRICS = {
+    "temp_min":   ("temperature", "F"),
+    "temp_max":   ("temperature", "F"),
+    "wind_gust":  ("windGust", "mph"),
+    "wind_speed": ("windSpeed", "mph"),
+    "snow":       ("snowfallAmount", "in"),
+    "ice":        ("iceAccumulation", "in"),
+    "humidity":   ("relativeHumidity", "pct"),
+    "dewpoint":   ("dewpoint", "F"),
+}
+
+
+def _biz_conv(value, uom, want):
+    """NWS returns SI with an explicit unit code. Convert once, here,
+    so no caller has to remember which fields are metric."""
+    if value is None:
+        return None
+    u = (uom or "").lower()
+    try:
+        v = float(value)
+    except Exception:
+        return None
+    if want == "F":
+        return v * 9.0 / 5.0 + 32.0 if "degc" in u else v
+    if want == "mph":
+        if "km_h-1" in u or "km/h" in u:
+            return v * 0.621371
+        if "m_s-1" in u:
+            return v * 2.23694
+        return v
+    if want == "in":
+        if "mm" in u:
+            return v / 25.4
+        return v
+    return v
+
+
+def _biz_parse_interval(s: str):
+    """NWS validTime looks like 2026-12-25T06:00:00+00:00/PT6H.
+    Returns (start_ms, end_ms)."""
+    try:
+        iso, dur = (s or "").split("/")
+        start = datetime.fromisoformat(iso.replace("Z", "+00:00"))
+        hours = 0.0
+        m = re.match(r"P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?)?", dur or "")
+        if m:
+            hours = (int(m.group(1) or 0) * 24 + int(m.group(2) or 0)
+                     + int(m.group(3) or 0) / 60.0)
+        start_ms = int(start.timestamp() * 1000)
+        return start_ms, start_ms + int(hours * 3600000)
+    except Exception:
+        return None, None
+
+
+def _biz_fetch_grid(grid_url: str):
+    """The whole gridpoint forecast for one cell, parsed into series.
+
+    {metric: [(start_ms, end_ms, value), ...]} in American units.
+    Returns the last good copy on failure rather than an empty one, so a
+    blip at NWS never reads as "nothing crosses your lines today."
+    """
+    if not grid_url:
+        return {}
+    now_ms = int(time.time() * 1000)
+    hit = _BIZ_GRID_CACHE.get(grid_url)
+    if hit and now_ms - hit[0] < _BIZ_GRID_TTL_MS:
+        return hit[1]
+    try:
+        req = urllib.request.Request(grid_url, headers=_NWS_UA)
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            props = (json.loads(resp.read().decode("utf-8"))
+                     .get("properties") or {})
+    except Exception as e:
+        print(f"[biz] grid fetch failed {grid_url}: {e!r}", flush=True)
+        return hit[1] if hit else {}
+
+    out = {}
+    for metric, (field, want) in _BIZ_METRICS.items():
+        blk = props.get(field) or {}
+        uom = blk.get("uom") or ""
+        series = []
+        for v in (blk.get("values") or []):
+            s, e = _biz_parse_interval(v.get("validTime"))
+            val = _biz_conv(v.get("value"), uom, want)
+            if s is not None and val is not None:
+                series.append((s, e, val))
+        if series:
+            out[metric] = series
+    _BIZ_GRID_CACHE[grid_url] = (now_ms, out)
+    return out
+
+
+def _biz_day_window(ymd: str, tz_name: str):
+    """Local midnight to midnight, in epoch ms."""
+    try:
+        tz = ZoneInfo(tz_name or "America/Chicago")
+    except Exception:
+        tz = ZoneInfo("America/Chicago")
+    y, m, d = (int(x) for x in ymd.split("-"))
+    start = datetime(y, m, d, 0, 0, tzinfo=tz)
+    return (int(start.timestamp() * 1000),
+            int((start + timedelta(days=1)).timestamp() * 1000))
+
+
+def _biz_day_range(series, lo_ms: int, hi_ms: int):
+    """The low and high a metric reaches inside a window, and when it
+    peaks. A forecast value is a RANGE: a Meteorologist writing "gusts
+    20 to 30" has to serve a roofer at 25 and a crane at 35 from the
+    same words, so we never collapse it to one number."""
+    vals = [(s, v) for (s, e, v) in (series or [])
+            if e is not None and e > lo_ms and s < hi_ms]
+    if not vals:
+        return None
+    lo = min(v for _s, v in vals)
+    hi = max(v for _s, v in vals)
+    peak_at = max(vals, key=lambda sv: sv[1])[0]
+    trough_at = min(vals, key=lambda sv: sv[1])[0]
+    return {"low": lo, "high": hi, "peak_at": peak_at, "trough_at": trough_at}
+
+
+# ══ Business weather: the lines, and the state of the day ══════════════
+# Two states only. Red means a line was crossed, green means none were.
+# No amber: that would be us judging what counts as "close", which is a
+# judgment nobody asked for and we would have to defend. Closeness is
+# shown instead, by putting the forecast range next to their number.
+
+_BIZ_STATE_ALERT = "alert"
+_BIZ_STATE_BELOW = "below"
+_BIZ_STATE_WORDS = {_BIZ_STATE_ALERT: "Weather Alert Day",
+                    _BIZ_STATE_BELOW: "Below Your Limits"}
+
+# Trade presets. Two or three lines each, with a starting number, so
+# nobody has to invent one. Owners know their trade, not their numbers.
+_BIZ_PRESETS = {
+    "snow_ice": {
+        "name": "Snow and ice removal, or public works",
+        "rules": [
+            {"metric": "temp_min", "comparator": "below", "limit_value": 15,
+             "units": "F", "label": "where salt stops working for most crews"},
+            {"metric": "snow", "comparator": "above", "limit_value": 1,
+             "units": "in", "label": "enough to put crews out"},
+            {"metric": "ice", "comparator": "above", "limit_value": 0.1,
+             "units": "in", "label": "freezing rain"},
+        ]},
+    "roofing": {
+        "name": "Roofing and exterior",
+        "rules": [
+            {"metric": "wind_gust", "comparator": "above", "limit_value": 25,
+             "units": "mph", "label": "too much wind for the deck"},
+            {"metric": "temp_min", "comparator": "below", "limit_value": 40,
+             "units": "F", "label": "too cold to seal"},
+        ]},
+    "concrete": {
+        "name": "Concrete and paving",
+        "rules": [
+            {"metric": "temp_min", "comparator": "below", "limit_value": 35,
+             "units": "F", "label": "overnight low that threatens a pour"},
+            {"metric": "temp_max", "comparator": "above", "limit_value": 90,
+             "units": "F", "label": "too hot to finish"},
+        ]},
+}
+
+
+def _biz_metric_words(metric: str) -> str:
+    # "Low", not "overnight low": the minimum does not always land
+    # overnight, and a label that is sometimes false is worse than a
+    # plainer one that is always true.
+    return {"temp_min": "Low", "temp_max": "High",
+            "wind_gust": "Gusts", "wind_speed": "Wind",
+            "snow": "Snow", "ice": "Ice", "humidity": "Humidity",
+            "dewpoint": "Dew point"}.get(metric, metric)
+
+
+def _biz_fmt(metric: str, v: float, bare: bool = False) -> str:
+    """Air temperature is said out loud on the reading, every time. Our
+    number is measured in the air and theirs may be about the road, and
+    the gap between those two is somebody's morning. The limit itself
+    reads bare, because "your line is air temp 15F" is clumsy."""
+    if metric in ("temp_min", "temp_max", "dewpoint"):
+        return (f"{int(round(v))}\u00b0F" if bare
+                else f"air temp {int(round(v))}\u00b0F")
+    if metric in ("wind_gust", "wind_speed"):
+        return f"{int(round(v))} mph"
+    if metric in ("snow", "ice"):
+        return f"{v:.1f} in".replace(".0 in", " in")
+    return f"{int(round(v))}"
+
+
+def _biz_check_rule(rule: dict, rng: dict):
+    """Does this line get crossed, and by what?
+
+    Trips on the far end of the range, not the middle. A crew standing
+    down because gusts MIGHT hit 30 has lost an hour. A crew up there
+    when they do has lost more than that.
+    """
+    if not rng:
+        return None
+    lo, hi = rng["low"], rng["high"]
+    limit = float(rule["limit_value"])
+    if rule["comparator"] == "above":
+        crossed, reach, at = hi > limit, hi, rng["peak_at"]
+    else:
+        crossed, reach, at = lo < limit, lo, rng["trough_at"]
+    return {"metric": rule["metric"], "crossed": crossed,
+            "limit": limit, "low": lo, "high": hi,
+            "reach": reach, "at": at,
+            "label": rule.get("label") or "", "units": rule.get("units") or ""}
+
+
+def _biz_evaluate(site: dict, rules: list, ymd: str):
+    """The state of one day for one site, and every line's position.
+
+    Lines that do not cross are kept, not discarded: showing the
+    forecast beside their number is how somebody sees it was close
+    without us inventing a word for close.
+    """
+    grid = _biz_fetch_grid(site.get("grid_url"))
+    if not grid:
+        return None
+    lo_ms, hi_ms = _biz_day_window(ymd, site.get("tz_name"))
+    results = []
+    for r in rules:
+        if not r.get("enabled", True):
+            continue
+        rng = _biz_day_range(grid.get(r["metric"]), lo_ms, hi_ms)
+        got = _biz_check_rule(r, rng)
+        if got:
+            results.append(got)
+    if not results:
+        return None
+    crossed = [r for r in results if r["crossed"]]
+    return {"ymd": ymd,
+            "state": _BIZ_STATE_ALERT if crossed else _BIZ_STATE_BELOW,
+            "lines": results, "crossings": crossed}
+
+
+def _biz_hour_words(at_ms: int, tz_name: str) -> str:
+    try:
+        tz = ZoneInfo(tz_name or "America/Chicago")
+    except Exception:
+        tz = ZoneInfo("America/Chicago")
+    t = datetime.fromtimestamp(at_ms / 1000, tz)
+    return t.strftime("%-I %p").lower().replace("am", "AM").replace("pm", "PM")
+
+
+_BIZ_SUMMARY_CACHE = {}          # grid_url -> (fetched_ms, sentence)
+
+
+def _biz_site_live_on(site: dict, ymd: str) -> bool:
+    """Is this site in play on this date?
+
+    A permanent yard has no dates and is always live. An away game has
+    both and is live for one day. Expired sites stay in the table so
+    the record of what we told them survives, they just stop firing.
+    """
+    s, e = site.get("starts_on"), site.get("ends_on")
+    if s and ymd < s:
+        return False
+    if e and ymd > e:
+        return False
+    return True
+
+
+def _biz_summary(site: dict) -> str:
+    """One sentence on what the day looks like, before we get to their
+    lines. Reuses the Stormline forecast sentence so a business and a
+    consumer never read two different descriptions of one day.
+
+    Cached per grid cell, like everything else here."""
+    key = site.get("grid_url") or f"{site.get('lat')},{site.get('lng')}"
+    now_ms = int(time.time() * 1000)
+    hit = _BIZ_SUMMARY_CACHE.get(key)
+    if hit and now_ms - hit[0] < 60 * 60 * 1000:
+        return hit[1]
+    try:
+        fc = _nws_point_forecast(float(site["lat"]), float(site["lng"]))
+        line = _stormline_daily_line(fc) if fc else ""
+    except Exception as e:
+        print(f"[biz] summary failed: {e!r}", flush=True)
+        return hit[1] if hit else ""
+    _BIZ_SUMMARY_CACHE[key] = (now_ms, line)
+    return line
+
+
+def _biz_next_impact(site: dict, rules: list, after_ymd: str, days: int = 6):
+    """The next day that crosses one of their lines.
+
+    On a quiet morning this is the most useful sentence we can write.
+    Nobody needs to be told today is fine at length; they want to know
+    when the next one is coming so they can plan crews around it.
+    """
+    try:
+        y, mo, d = (int(x) for x in after_ymd.split("-"))
+        base = datetime(y, mo, d)
+    except Exception:
+        return None
+    for i in range(1, days + 1):
+        ymd = (base + timedelta(days=i)).strftime("%Y-%m-%d")
+        ev = _biz_evaluate(site, rules, ymd)
+        if ev and ev["state"] == _BIZ_STATE_ALERT:
+            try:
+                tz = ZoneInfo(site.get("tz_name") or "America/Chicago")
+            except Exception:
+                tz = ZoneInfo("America/Chicago")
+            day_word = datetime(
+                *(int(x) for x in ymd.split("-")), tzinfo=tz).strftime("%A")
+            first = ev["crossings"][0]
+            return {"ymd": ymd, "day": day_word,
+                    "metric": first["metric"], "ev": ev}
+    return None
+
+
+def _biz_compose_brief(site: dict, ev: dict, summary: str = "",
+                       next_impact: dict = None, tomorrow: bool = False) -> str:
+    """The message a crew reads at four in the morning.
+
+    Rules that hold here and are easy to lose: no percentages, no
+    telling anyone what to do, no "all clear", and air temperature named
+    as air temperature. The state words are about their lines, never
+    about their work, so a green day never reads as permission.
+    """
+    tz = site.get("tz_name")
+    head = _BIZ_STATE_WORDS[ev["state"]]
+    where = site.get("site_name") or site.get("address", "").split(",")[0]
+    when = "Tomorrow" if tomorrow else None
+    # The state leads. At four in the morning the first question is
+    # whether today is a problem, and the summary answers a different
+    # one. Orientation second, headline first.
+    first = f"{head} for {where}." if where else f"{head}."
+    out = [f"{when}: {first}" if when else first]
+    if summary:
+        out.append(summary)
+
+    if ev["crossings"]:
+        for c in ev["crossings"]:
+            when = _biz_hour_words(c["at"], tz)
+            out.append(
+                f"{_biz_metric_words(c['metric'])} "
+                f"{_biz_fmt(c['metric'], c['reach'])} around {when}. "
+                f"Your line is {_biz_fmt(c['metric'], c['limit'], bare=True)}.")
+    else:
+        # Say what was checked. Silence about the quiet lines would
+        # leave them wondering whether anything was looked at.
+        # Zero snow is not information. Accumulations sitting at nothing
+        # are dropped; a temperature always carries a real reading.
+        worth = [r for r in ev["lines"]
+                 if r["metric"] not in ("snow", "ice")
+                 or round(r["reach"], 1) > 0]
+        near = sorted(worth or ev["lines"],
+                      key=lambda r: abs(r["reach"] - r["limit"]))[:2]
+        for c in near:
+            out.append(
+                f"{_biz_metric_words(c['metric'])} "
+                f"{_biz_fmt(c['metric'], c['reach'])}. "
+                f"Your line is {_biz_fmt(c['metric'], c['limit'], bare=True)}.")
+
+    # On a quiet day, when the next one lands is the useful sentence.
+    if next_impact:
+        out.append(f"Next day crossing a line: {next_impact['day']}, "
+                   f"as the forecast stands now.")
+    if (site.get("coverage_mode") or "automated_only") == "automated_only":
+        out.append("Automated from National Weather Service data, "
+                   "not reviewed by a Meteorologist.")
+    return "\n".join(out)
+
+
+def _biz_delta_reason(prev: dict, now: dict, decision_hour: int,
+                      tz_name: str):
+    """Is this change worth a second message, or is it jitter?
+
+    Asymmetric on purpose. Weather arriving two hours late is an
+    inconvenience. Two hours early can wreck a day that was already
+    planned around our four o'clock message.
+    """
+    if not prev:
+        return None
+    if prev.get("state") != now.get("state"):
+        return "the day changed"
+    was = {c["metric"]: c for c in (prev.get("crossings") or [])}
+    now_c = {c["metric"]: c for c in (now.get("crossings") or [])}
+    for metric, c in now_c.items():
+        if metric not in was:
+            return f"{_biz_metric_words(metric).lower()} now crosses your line"
+    for metric, c in now_c.items():
+        old = was.get(metric)
+        if not old:
+            continue
+        moved_h = (c["at"] - old["at"]) / 3600000.0
+        if moved_h <= -1:
+            return f"{_biz_metric_words(metric).lower()} is coming earlier"
+        if moved_h >= 2:
+            return f"{_biz_metric_words(metric).lower()} is running later"
+        # Crossing their decision hour matters more than the clock gap:
+        # past it, everything they planned at the brief is already wrong.
+        try:
+            tz = ZoneInfo(tz_name or "America/Chicago")
+            oh = datetime.fromtimestamp(old["at"] / 1000, tz).hour
+            nh = datetime.fromtimestamp(c["at"] / 1000, tz).hour
+            if (oh >= decision_hour) != (nh >= decision_hour):
+                return f"{_biz_metric_words(metric).lower()} moved across your decision hour"
+        except Exception:
+            pass
+    return None
+
+
+# Nothing reaches a crew until this is on. Same switch discipline as
+# the outreach sender: the first message is a decision, not a deploy.
+_BIZ_SENDING_ENABLED = os.environ.get("WV_BUSINESS_SENDING", "").strip() == "on"
+
+
+def _biz_recipients(site_id: int) -> list:
+    try:
+        with db() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT name, role, phone, email, wants "
+                            "FROM business_seats WHERE site_id = %s", (site_id,))
+                return [dict(r) for r in (cur.fetchall() or [])]
+    except Exception:
+        return []
+
+
+def _biz_log(site_id: int, ymd: str, kind: str, state: str, body: str,
+             recipients: list, reason: str = None) -> None:
+    """The record. Written whether or not sending is switched on, so the
+    log is complete from the first day rather than starting whenever
+    somebody remembered to flip a variable."""
+    try:
+        with db() as conn:
+            with conn.cursor() as cur:
+                cur.execute("""INSERT INTO business_brief_log
+                               (site_id, ymd, kind, state, body, sent_at,
+                                recipients, reason)
+                               VALUES (%s,%s,%s,%s,%s,%s,%s,%s)""",
+                            (site_id, ymd, kind, state, body,
+                             int(time.time() * 1000),
+                             json.dumps(recipients or []), reason))
+    except Exception as e:
+        print(f"[biz] log failed for site {site_id}: {e!r}", flush=True)
+
+
+def _biz_send(site: dict, body: str) -> list:
+    """Deliver to the owner and every seat. Returns who got what."""
+    out = []
+    for p in _biz_recipients(site["id"]):
+        if not _BIZ_SENDING_ENABLED:
+            out.append({"to": p.get("phone") or p.get("email"),
+                        "role": p.get("role"), "status": "held, sending is off"})
+            continue
+        ok = False
+        if p.get("phone"):
+            ok = bool(send_sms(p["phone"], body))
+        elif p.get("email"):
+            ok = bool(send_email(p["email"], "Your weather brief", body))
+        out.append({"to": p.get("phone") or p.get("email"),
+                    "role": p.get("role"),
+                    "status": "sent" if ok else "failed"})
+    return out
+
+
+def _biz_brief_pass() -> int:
+    """Once an hour: any site whose decision hour has arrived gets its
+    brief, and any site whose day has materially changed gets told."""
+    sent = 0
+    try:
+        with db() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT * FROM business_sites WHERE active "
+                            "AND grid_url IS NOT NULL ORDER BY id LIMIT 500")
+                # Date-limited sites are filtered per day below, not
+                # here, because "today" depends on each site's own zone.
+                sites = [dict(r) for r in (cur.fetchall() or [])]
+    except Exception as e:
+        print(f"[biz] site query failed: {e!r}", flush=True)
+        return 0
+
+    for site in sites:
+        try:
+            tz = ZoneInfo(site.get("tz_name") or "America/Chicago")
+            now_local = datetime.now(tz)
+            ymd = now_local.strftime("%Y-%m-%d")
+            with db() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT * FROM business_rules WHERE site_id = %s "
+                                "AND enabled", (site["id"],))
+                    rules = [dict(r) for r in (cur.fetchall() or [])]
+            if not rules:
+                continue
+            if not _biz_site_live_on(site, ymd):
+                continue
+            ev = _biz_evaluate(site, rules, ymd)
+            if not ev:
+                continue
+
+            with db() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT state, crossings FROM business_day_state "
+                                "WHERE site_id = %s AND ymd = %s",
+                                (site["id"], ymd))
+                    row = cur.fetchone()
+            prev = None
+            if row:
+                try:
+                    prev = {"state": row["state"],
+                            "crossings": json.loads(row["crossings"] or "[]")}
+                except Exception:
+                    prev = {"state": row["state"], "crossings": []}
+
+            with db() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("""INSERT INTO business_day_state
+                                   (site_id, ymd, state, crossings,
+                                    auto_state, computed_at)
+                                   VALUES (%s,%s,%s,%s,%s,%s)
+                                   ON CONFLICT (site_id, ymd) DO UPDATE SET
+                                     state = EXCLUDED.state,
+                                     crossings = EXCLUDED.crossings,
+                                     auto_state = EXCLUDED.auto_state,
+                                     computed_at = EXCLUDED.computed_at""",
+                                (site["id"], ymd, ev["state"],
+                                 json.dumps(ev["crossings"]), ev["state"],
+                                 int(time.time() * 1000)))
+
+            already = False
+            with db() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("""SELECT 1 FROM business_brief_log
+                                   WHERE site_id = %s AND ymd = %s
+                                     AND kind = 'brief'""", (site["id"], ymd))
+                    already = bool(cur.fetchone())
+
+            if not already:
+                if now_local.hour < int(site.get("decision_hour") or 4):
+                    continue
+                nxt = (_biz_next_impact(site, rules, ymd)
+                       if ev["state"] == _BIZ_STATE_BELOW else None)
+                body = _biz_compose_brief(site, ev, _biz_summary(site), nxt)
+                _biz_log(site["id"], ymd, "brief", ev["state"], body,
+                         _biz_send(site, body))
+                sent += 1
+                continue
+
+            # The optional night-before look at tomorrow, for anyone who
+            # staffs crews in the evening rather than at the crack of it.
+            ph = site.get("preview_hour")
+            if ph is not None and now_local.hour >= int(ph):
+                tmr = (now_local + timedelta(days=1)).strftime("%Y-%m-%d")
+                with db() as conn:
+                    with conn.cursor() as cur:
+                        cur.execute("""SELECT 1 FROM business_brief_log
+                                       WHERE site_id = %s AND ymd = %s
+                                         AND kind = 'preview'""",
+                                    (site["id"], tmr))
+                        done = bool(cur.fetchone())
+                if not done:
+                    ev_t = _biz_evaluate(site, rules, tmr)
+                    if ev_t:
+                        body = _biz_compose_brief(site, ev_t, tomorrow=True)
+                        _biz_log(site["id"], tmr, "preview", ev_t["state"],
+                                 body, _biz_send(site, body))
+                        sent += 1
+                        continue
+
+            # The brief has gone. Only a real change earns a second one.
+            reason = _biz_delta_reason(prev, ev,
+                                       int(site.get("decision_hour") or 4),
+                                       site.get("tz_name"))
+            if not reason:
+                continue
+            with db() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("""SELECT COUNT(*) AS n FROM business_brief_log
+                                   WHERE site_id = %s AND ymd = %s
+                                     AND kind = 'delta'""", (site["id"], ymd))
+                    n = int((cur.fetchone() or {}).get("n") or 0)
+            if n >= 3:          # a jittery forecast must not spam a crew
+                continue
+            body = (f"Update: {reason}.\n" + _biz_compose_brief(site, ev))
+            _biz_log(site["id"], ymd, "delta", ev["state"], body,
+                     _biz_send(site, body), reason)
+            sent += 1
+        except Exception as e:
+            print(f"[biz] site {site.get('id')} failed: {e!r}", flush=True)
+    if sent:
+        print(f"[biz] {sent} messages", flush=True)
+    return sent
 
 
 # ══ Weather-led outreach: the rules ════════════════════════════════════
