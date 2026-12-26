@@ -222,7 +222,7 @@ ROSIE_MISSED_BRIEF_ALERTS_ENABLED = (
 
 # Backend build identity (July 2026). Bumped with every shipped app.py so
 # the Command Center's version light can prove what's actually deployed.
-BACKEND_BUILD = "0702-379"
+BACKEND_BUILD = "0702-380"
 
 # Resend key as a module-level name (July 24, 2026). Two email senders,
 # team invites and Crew welcome emails, referenced this bare name but it
@@ -3356,6 +3356,9 @@ ALTER TABLE sentry_subscribers ADD COLUMN IF NOT EXISTS muted_groups TEXT;
             ALTER TABLE business_seats ADD COLUMN IF NOT EXISTS removed_at BIGINT;
             ALTER TABLE business_seats ADD COLUMN IF NOT EXISTS removed_by TEXT;
             ALTER TABLE business_brief_log ADD COLUMN IF NOT EXISTS brief_key TEXT;
+ALTER TABLE business_sites ADD COLUMN IF NOT EXISTS resolved_place TEXT;
+ALTER TABLE business_sites ADD COLUMN IF NOT EXISTS county TEXT;
+ALTER TABLE business_sites ADD COLUMN IF NOT EXISTS state TEXT;
             ALTER TABLE business_brief_log ADD COLUMN IF NOT EXISTS parent_key TEXT;
             ALTER TABLE business_brief_log ADD COLUMN IF NOT EXISTS meta TEXT;
             CREATE INDEX IF NOT EXISTS idx_business_brief_log_key
@@ -25547,7 +25550,7 @@ __WV_HEADER__
 
   <div class=card>
     <h2>Watch a place</h2>
-    <label>Address</label>
+    <label>Address, with the city and state</label>
     <input id=f-address placeholder="1205 Chestnut Lane, Lebanon, IN 46052">
     <div class=row>
       <div><label>Call it</label>
@@ -25621,7 +25624,9 @@ _BIZWX_SCRIPT = """<script>
         var d = document.createElement("div");
         d.className = "site";
         d.innerHTML = "<b>" + esc(s.site_name || s.address) + "</b>" +
-          "<small>" + esc(s.address) + "<br>" +
+          "<small>" + esc(s.address) +
+          (s.resolved_place ? " &rarr; <b style='color:#CFE0FF'>" +
+            esc(s.resolved_place) + "</b>" : "") + "<br>" +
           esc(PRESETS[s.trade] || s.trade) + " &middot; " + s.rules + " lines &middot; " +
           s.seats + " seat" + (s.seats===1?"":"s") +
           " &middot; brief at " + s.decision_hour + ":00" +
@@ -25653,8 +25658,11 @@ _BIZWX_SCRIPT = """<script>
           "That did not work.") + "</pre>";
         return;
       }
-      out.innerHTML = "<pre>Watching it. " + j.rules +
-        " lines set from the preset.</pre>";
+      out.innerHTML = "<pre>Placed at " + esc(j.place || "unknown") +
+        ".\nTimes are " + esc(j.tz_name) + ", brief at " +
+        j.decision_hour + ":00.\n" + j.rules +
+        " lines set from the preset.\n\nIf that is not the right place, " +
+        "remove it and type the address again with the city and state.</pre>";
       document.getElementById("f-address").value = "";
       document.getElementById("f-name").value = "";
       loadSites();
@@ -43820,6 +43828,50 @@ def _geocode_looks_confident(query, geo):
     # Case 3: no state signal and not a bare state name. We cannot verify
     # the state, so accept but flag it for the logs.
     return True, "unverified-no-state-signal"
+
+
+def _biz_address_has_state(query):
+    """Does this address name a state? Business sites demand one.
+
+    _geocode_looks_confident is deliberately lenient here: with no state
+    signal it returns True with "unverified-no-state-signal", which is
+    right when importing a member list and wrong for a site. A member
+    placed in the wrong state is a bad row somebody fixes. A site placed
+    in the wrong state sends a business owner a forecast for a place
+    1,000 miles away, every morning, and reads perfectly while doing it.
+    So: no state, no site.
+    """
+    q = (query or "").strip().lower()
+    if not q:
+        return False
+    toks = [t for t in q.replace(",", " ").split() if t]
+    padded = " " + q + " "
+    for name in _US_STATES:
+        if (" " + name + " ") in padded:
+            return True
+    # A two-letter code only counts at the end, where a state goes.
+    # Scanning every token reads "the yard in town" as Indiana, which is
+    # precisely the silent mismatch this function exists to stop.
+    tail = list(toks)
+    if tail and len(tail[-1]) == 5 and tail[-1].isdigit():
+        tail.pop()                      # trailing ZIP
+    if tail and len(tail[-1]) == 10 and tail[-1][:5].isdigit():
+        tail.pop()                      # ZIP+4 written as 46052-1234
+    if tail and len(tail[-1]) == 2 and tail[-1].upper() in _US_ABBREV_TO_STATE:
+        return True
+    return False
+
+
+def _biz_place_label(geo):
+    """'Lebanon, Boone County, Indiana' — what we matched, in words."""
+    parts = [geo.get("name"), geo.get("admin2"), geo.get("admin1")]
+    seen, out = set(), []
+    for p in parts:
+        p = (p or "").strip()
+        if p and p.lower() not in seen:
+            seen.add(p.lower())
+            out.append(p)
+    return ", ".join(out)
 
 
 def _geocode_address(query: str) -> Optional[dict]:
@@ -77587,6 +77639,12 @@ def biz_create_site():
         return jsonify({"ok": False, "error": "unknown-trade",
                         "known": sorted(_BIZ_PRESETS)}), 400
 
+    if not _biz_address_has_state(address):
+        return jsonify({"ok": False, "error": "need-state",
+                        "message": "Add the city and state. Without a state "
+                                   "the lookup will happily find a street of "
+                                   "that name in the wrong part of the "
+                                   "country and never tell you."}), 400
     geo = None
     try:
         geo = _geocode_address(address)
@@ -77594,8 +77652,17 @@ def biz_create_site():
         print(f"[biz] geocode failed: {e!r}", flush=True)
     if not geo or geo.get("lat") is None:
         return jsonify({"ok": False, "error": "address-not-found",
-                        "message": "That address could not be placed. Try "
-                                   "adding the city and state."}), 400
+                        "message": "That address could not be placed. Check "
+                                   "the spelling, or try the nearest "
+                                   "intersection."}), 400
+    conf_ok, conf_why = _geocode_looks_confident(address, geo)
+    if not conf_ok:
+        return jsonify({"ok": False, "error": "geocode-unsure",
+                        "message": "That address resolved to "
+                                   + (_biz_place_label(geo) or "somewhere else")
+                                   + ", which does not match the state you "
+                                     "typed. Nothing was created.",
+                        "reason": conf_why}), 400
     lat, lng = float(geo["lat"]), float(geo["lng"])
     grid = None
     try:
@@ -77607,6 +77674,20 @@ def biz_create_site():
                         "message": "The National Weather Service does not "
                                    "publish a forecast grid for that "
                                    "location."}), 400
+
+    place = _biz_place_label(geo)
+    try:
+        tz_name = _timezone_for_latlng(lat, lng) or "America/Chicago"
+    except Exception:
+        tz_name = "America/Chicago"
+    # An hour of 0 is a real answer (midnight), so "or 4" would eat it.
+    raw_hour = str(b.get("decision_hour") or "").strip()
+    try:
+        hour = int(raw_hour) if raw_hour else 4
+    except Exception:
+        hour = 4
+    if not 0 <= hour <= 23:
+        hour = 4
 
     now = int(time.time() * 1000)
     try:
@@ -77621,15 +77702,18 @@ def biz_create_site():
                                RETURNING id""",
                             (user.get("id"), (b.get("org_name") or "").strip() or None,
                              (b.get("site_name") or "").strip() or None,
-                             address, lat, lng, grid,
-                             (b.get("tz_name") or "America/Indiana/Indianapolis"),
-                             trade, int(b.get("decision_hour") or 4),
-                             (int(b["preview_hour"])
+                             address, lat, lng, grid, tz_name,
+                             trade, hour,
+                             (int(str(b["preview_hour"]).strip())
                               if str(b.get("preview_hour") or "").strip() else None),
                              (b.get("coverage_mode") or "automated_only"),
                              (b.get("starts_on") or None),
                              (b.get("ends_on") or None), now, now))
                 site_id = cur.fetchone()["id"]
+                cur.execute("""UPDATE business_sites SET resolved_place=%s,
+                                 county=%s, state=%s WHERE id=%s""",
+                            (place, geo.get("admin2"), geo.get("admin1"),
+                             site_id))
 
                 for r in _BIZ_PRESETS[trade]["rules"]:
                     cur.execute("""INSERT INTO business_rules
@@ -77655,7 +77739,8 @@ def biz_create_site():
         return jsonify({"ok": False, "error": str(e)[:160]}), 500
 
     return jsonify({"ok": True, "site_id": site_id, "lat": lat, "lng": lng,
-                    "grid_url": grid,
+                    "grid_url": grid, "place": place, "tz_name": tz_name,
+                    "decision_hour": hour,
                     "rules": len(_BIZ_PRESETS[trade]["rules"])})
 
 
